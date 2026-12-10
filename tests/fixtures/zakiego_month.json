@@ -1,0 +1,90 @@
+{
+  "location": {
+    "name": "Kota Kediri",
+    "slug": "kediri",
+    "province": "Jawa Timur",
+    "latitude": -7.81219,
+    "longitude": 112.01428,
+    "elevation": 71,
+    "timezone": "Asia/Jakarta",
+    "timezone_abbr": "WIB"
+  },
+  "method": {
+    "id": "kemenag",
+    "name": "Kemenag RI",
+    "fajr_angle": 20,
+    "isha_angle": 18,
+    "isha_minutes": null,
+    "ihtiyat_minutes": 2,
+    "asr": "standard"
+  },
+  "month": "2026-12",
+  "days": [
+    {
+      "date": "2026-12-01",
+      "weekday": "Selasa",
+      "hijri": {
+        "date": "1448-06-21",
+        "day": 21,
+        "month": 6,
+        "month_name": "Jumadil Akhir",
+        "year": 1448,
+        "text": "21 Jumadil Akhir 1448 H"
+      },
+      "utc_offset": "+07:00",
+      "times": {
+        "imsak": "03:32",
+        "fajr": "03:42",
+        "sunrise": "05:01",
+        "dhuha": "05:30",
+        "dhuhr": "11:24",
+        "asr": "14:49",
+        "maghrib": "17:41",
+        "isha": "18:56"
+      },
+      "timestamps": {
+        "imsak": "2026-12-01T03:32:00+07:00",
+        "fajr": "2026-12-01T03:42:00+07:00",
+        "sunrise": "2026-12-01T05:01:00+07:00",
+        "dhuha": "2026-12-01T05:30:00+07:00",
+        "dhuhr": "2026-12-01T11:24:00+07:00",
+        "asr": "2026-12-01T14:49:00+07:00",
+        "maghrib": "2026-12-01T17:41:00+07:00",
+        "isha": "2026-12-01T18:56:00+07:00"
+      }
+    },
+    {
+      "date": "2026-12-02",
+      "weekday": "Rabu",
+      "hijri": {
+        "date": "1448-06-22",
+        "day": 22,
+        "month": 6,
+        "month_name": "Jumadil Akhir",
+        "year": 1448,
+        "text": "22 Jumadil Akhir 1448 H"
+      },
+      "utc_offset": "+07:00",
+      "times": {
+        "imsak": "03:32",
+        "fajr": "03:42",
+        "sunrise": "05:01",
+        "dhuha": "05:31",
+        "dhuhr": "11:25",
+        "asr": "14:49",
+        "maghrib": "17:41",
+        "isha": "18:56"
+      },
+      "timestamps": {
+        "imsak": "2026-12-02T03:32:00+07:00",
+        "fajr": "2026-12-02T03:42:00+07:00",
+        "sunrise": "2026-12-02T05:01:00+07:00",
+        "dhuha": "2026-12-02T05:31:00+07:00",
+        "dhuhr": "2026-12-02T11:25:00+07:00",
+        "asr": "2026-12-02T14:49:00+07:00",
+        "maghrib": "2026-12-02T17:41:00+07:00",
+        "isha": "2026-12-02T18:56:00+07:00"
+      }
+    }
+  ]
+}

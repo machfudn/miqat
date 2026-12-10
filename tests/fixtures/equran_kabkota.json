@@ -1,0 +1,11 @@
+{
+  "code": 200,
+  "message": "Daftar kabupaten/kota di Jawa Timur",
+  "data": [
+    "Kab. Bangkalan",
+    "Kab. Banyuwangi",
+    "Kab. Blitar",
+    "Kab. Bojonegoro",
+    "Kab. Bondowoso"
+  ]
+}

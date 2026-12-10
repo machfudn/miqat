@@ -1,0 +1,21 @@
+{
+  "count": 2,
+  "total": 514,
+  "provinces": 38,
+  "cities": [
+    {
+      "id": "35.06",
+      "slug": "kab-kediri",
+      "name": "Kabupaten Kediri",
+      "type": "kabupaten",
+      "province": "Jawa Timur",
+      "capital": "Ngasem",
+      "latitude": -7.80216,
+      "longitude": 112.04111,
+      "elevation": 72,
+      "timezone": "Asia/Jakarta",
+      "population": 1691976,
+      "url": "https://sholat.zakiego.com/kab-kediri"
+    }
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "status": "ok",
+  "data": [
+    {"tanggal_masehi": "2026-12-01", "imsak": "03:32", "subuh": "03:42", "zuhur": "11:24", "ashar": "14:49", "maghrib": "17:40", "isya": "18:56"},
+    {"tanggal_masehi": "2026-12-02", "imsak": "03:32", "subuh": "03:42", "zuhur": "11:25", "ashar": "14:49", "maghrib": "17:41", "isya": "18:56"}
+  ]
+}

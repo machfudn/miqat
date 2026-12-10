@@ -1,0 +1,39 @@
+{
+  "code": 200,
+  "message": "Jadwal shalat berhasil diambil",
+  "data": {
+    "provinsi": "Jawa Timur",
+    "kabkota": "Kota Kediri",
+    "bulan": 12,
+    "tahun": 2026,
+    "bulan_nama": "Desember",
+    "jadwal": [
+      {
+        "tanggal": 1,
+        "tanggal_lengkap": "2026-12-01",
+        "hari": "Selasa",
+        "imsak": "03:32",
+        "subuh": "03:42",
+        "terbit": "05:01",
+        "dhuha": "05:30",
+        "dzuhur": "11:24",
+        "ashar": "14:49",
+        "maghrib": "17:40",
+        "isya": "18:56"
+      },
+      {
+        "tanggal": 2,
+        "tanggal_lengkap": "2026-12-02",
+        "hari": "Rabu",
+        "imsak": "03:32",
+        "subuh": "03:42",
+        "terbit": "05:02",
+        "dhuha": "05:31",
+        "dzuhur": "11:25",
+        "ashar": "14:49",
+        "maghrib": "17:41",
+        "isya": "18:56"
+      }
+    ]
+  }
+}

@@ -1,0 +1,37 @@
+{
+  "status": true,
+  "request": {
+    "path": "/sholat/jadwal/1632/2026/12"
+  },
+  "data": {
+    "id": 1632,
+    "lokasi": "KOTA KEDIRI",
+    "daerah": "JAWA TIMUR",
+    "jadwal": [
+      {
+        "tanggal": "Selasa, 01/12/2026",
+        "imsak": "03:32",
+        "subuh": "03:42",
+        "terbit": "05:01",
+        "dhuha": "05:30",
+        "dzuhur": "11:24",
+        "ashar": "14:49",
+        "maghrib": "17:40",
+        "isya": "18:56",
+        "date": "2026-12-01"
+      },
+      {
+        "tanggal": "Rabu, 02/12/2026",
+        "imsak": "03:32",
+        "subuh": "03:42",
+        "terbit": "05:02",
+        "dhuha": "05:31",
+        "dzuhur": "11:25",
+        "ashar": "14:49",
+        "maghrib": "17:41",
+        "isya": "18:56",
+        "date": "2026-12-02"
+      }
+    ]
+  }
+}
