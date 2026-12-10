@@ -60,6 +60,7 @@ pub struct SharedInner {
 
 pub struct Shared {
     pub logger: Arc<Logger>,
+    pub player: Arc<audio::Player>,
     inner: Mutex<SharedInner>,
 }
 
@@ -73,8 +74,10 @@ fn potong(s: &str, n: usize) -> String {
 
 impl Shared {
     pub fn new(logger: Arc<Logger>, inner: SharedInner) -> Self {
+        let player = Arc::new(audio::Player::new(logger.clone()));
         Self {
             logger,
+            player,
             inner: Mutex::new(inner),
         }
     }
@@ -265,6 +268,8 @@ pub fn build_tray() -> Result<(TrayIcon, tray_icon::menu::CheckMenuItem), String
     let item_sumber = MenuItem::with_id("menu_sumber", "Sumber Data & API", true, None);
     let item_audio = MenuItem::with_id("menu_audio", "Audio & Pengingat", true, None);
     let item_sistem = MenuItem::with_id("menu_sistem", "Notifikasi & Log", true, None);
+    let item_pause = MenuItem::with_id("tray_pause", "Jeda / Lanjutkan Audio", true, None);
+    let item_stop = MenuItem::with_id("tray_stop", "Berhenti Audio", true, None);
     let auto_on = autostart_task_exists().unwrap_or(false);
     let item_autostart = CheckMenuItem::with_id("autostart", "Auto Nyala (Windows)", true, auto_on, None);
     let item_restart = MenuItem::with_id("restart", "Restart Aplikasi", true, None);
@@ -272,6 +277,9 @@ pub fn build_tray() -> Result<(TrayIcon, tray_icon::menu::CheckMenuItem), String
 
     for item in [
         &item_show as &dyn tray_icon::menu::IsMenuItem,
+        &PredefinedMenuItem::separator(),
+        &item_pause,
+        &item_stop,
         &PredefinedMenuItem::separator(),
         &item_jadwal,
         &item_khusus,

@@ -1,6 +1,6 @@
 // Scheduler thread: tick 1 detik, due_actions murni, tembak adzan.
 
-use crate::audio::{default_audio_path, resolve_audio, Player};
+use crate::audio::{default_audio_path, resolve_audio, PlayingInfo};
 use crate::config::{fixed_offset, PrayerKind};
 use crate::schedule::{next_month, DaySchedule, FetchCmd};
 use crate::{ErrKind, Shared};
@@ -120,11 +120,14 @@ pub fn due_actions(
 }
 
 pub fn run(shared: &Shared, fetch_tx: Sender<FetchCmd>) {
-    let player = Player::new(shared.logger.clone());
+    let player = shared.player.clone();
     let mut last_date: Option<NaiveDate> = None;
     let mut pending_since: Option<Instant> = None;
     let mut warned_for: Option<NaiveDate> = None;
     let mut last_hb: Option<(NaiveDate, u32)> = None;
+    let mut last_now_naive: Option<NaiveDateTime> = None;
+    let mut last_retry: Option<Instant> = None;
+    let mut fallback_warned_for: Option<NaiveDate> = None;
 
     loop {
         std::thread::sleep(Duration::from_secs(1));
@@ -138,6 +141,21 @@ pub fn run(shared: &Shared, fetch_tx: Sender<FetchCmd>) {
         }
         let offset = fixed_offset(&cfg.timezone);
         let now_local = Utc::now().with_timezone(&offset);
+        let now_naive_cur = now_local.naive_local();
+        if let Some(prev) = last_now_naive {
+            let jump = now_naive_cur.signed_duration_since(prev).num_seconds();
+            if jump < -5 || jump > 120 {
+                let mut g = shared.lock();
+                g.fired.clear();
+                g.skipped.clear();
+                shared.logger.write(
+                    cfg.offset_secs(),
+                    "INFO",
+                    &format!("Perubahan jam sistem terdeteksi ({jump}s), reset status jadwal harian"),
+                );
+            }
+        }
+        last_now_naive = Some(now_naive_cur);
         let today_date = now_local.date_naive();
         let today_str = today_date.format("%Y-%m-%d").to_string();
 
@@ -149,13 +167,49 @@ pub fn run(shared: &Shared, fetch_tx: Sender<FetchCmd>) {
         if last_date != Some(today_date) {
             last_date = Some(today_date);
             pending_since = Some(Instant::now());
+            last_retry = Some(Instant::now());
+            {
+                let mut g = shared.lock();
+                g.fired.retain(|k| k.starts_with(&today_str));
+                g.skipped.retain(|k| k.starts_with(&today_str));
+            }
             let (y, m) = (today_date.year() as i32, today_date.month());
             shared.logger.write(
                 cfg.offset_secs(),
                 "INFO",
-                &format!("tanggal berubah ke {today_str}"),
+                &format!("tanggal berubah ke {today_str} (bersihkan riwayat jadwal lama)"),
             );
             if cfg.auto_fetch && !cfg.manual_mode {
+                let _ = fetch_tx.send(FetchCmd::EnsureMonth {
+                    cfg: cfg.clone(),
+                    y,
+                    m,
+                    force: false,
+                });
+                // Prefetch bulan berikutnya saat memasuki 3 hari terakhir bulan berjalan.
+                if today_date.day() >= 28 {
+                    let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+                    let _ = fetch_tx.send(FetchCmd::EnsureMonth {
+                        cfg: cfg.clone(),
+                        y: ny,
+                        m: nm,
+                        force: false,
+                    });
+                }
+            }
+        } else if !today_matches && cfg.auto_fetch && !cfg.manual_mode {
+            // Retry berkala setiap 15 menit jika jadwal hari ini masih kosong/gagal fetch.
+            let should_retry = last_retry
+                .map(|t| t.elapsed() >= Duration::from_secs(900))
+                .unwrap_or(true);
+            if should_retry {
+                last_retry = Some(Instant::now());
+                let (y, m) = (today_date.year() as i32, today_date.month());
+                shared.logger.write(
+                    cfg.offset_secs(),
+                    "INFO",
+                    &format!("Retry ambil jadwal bulan {y}-{m:02} karena jadwal hari ini belum tersedia"),
+                );
                 let _ = fetch_tx.send(FetchCmd::EnsureMonth {
                     cfg: cfg.clone(),
                     y,
@@ -246,19 +300,51 @@ pub fn run(shared: &Shared, fetch_tx: Sender<FetchCmd>) {
                 };
                 shared.logger.write(
                     cfg.offset_secs(),
-                    "FIRE",
-                    &format!("Custom '{}' ({}) file {}", ev.title, ev.time, path.display()),
+                    "CUSTOM-OTOMATIS",
+                    &format!("Memutar otomatis '{}' ({}) file {}", ev.title, ev.time, path.display()),
                 );
                 if cfg.notify_adzan {
                     crate::send_notification("Jadwal Khusus", &format!("{} ({})", ev.title, ev.time));
                 }
-                let _ = player.play(&path, cfg.volume, cfg.offset_secs());
+                if let Err(e) = player.play_with_info(
+                    &path,
+                    cfg.volume,
+                    cfg.offset_secs(),
+                    PlayingInfo {
+                        label: ev.title.clone(),
+                        kind: None,
+                        is_auto: true,
+                    },
+                ) {
+                    shared.logger.write(
+                        cfg.offset_secs(),
+                        "ERROR",
+                        &format!("Gagal memutar otomatis '{}' ({}): {e}", ev.title, ev.time),
+                    );
+                }
             } else if diff > 120 {
                 shared.lock().skipped.insert(key);
             }
         }
 
-        let Some(today) = effective_day_schedule(&today_str, today.as_ref(), &cfg) else {
+        let today_eff = effective_day_schedule(&today_str, today.as_ref(), &cfg).or_else(|| {
+            let last_cached = shared.lock().view.month.last().cloned();
+            if let Some(mut fb) = last_cached {
+                fb.date = today_str.clone();
+                if fallback_warned_for != Some(today_date) {
+                    fallback_warned_for = Some(today_date);
+                    shared.logger.write(
+                        cfg.offset_secs(),
+                        "WARN",
+                        &format!("Jadwal {today_str} belum tersedia, menggunakan jadwal cache terakhir sebagai fallback"),
+                    );
+                }
+                Some(fb)
+            } else {
+                None
+            }
+        });
+        let Some(today) = today_eff else {
             continue;
         };
         if today.date != today_str {
@@ -285,8 +371,8 @@ pub fn run(shared: &Shared, fetch_tx: Sender<FetchCmd>) {
                     };
                     shared.logger.write(
                         cfg.offset_secs(),
-                        "FIRE",
-                        &format!("Pengingat {} ({} menit sebelum)", kind.label(), cfg.pre_adzan_minutes),
+                        "PENGINGAT-OTOMATIS",
+                        &format!("Memutar otomatis pengingat {} ({} menit sebelum)", kind.label(), cfg.pre_adzan_minutes),
                     );
                     if cfg.notify_pre_adzan {
                         crate::send_notification(
@@ -294,7 +380,22 @@ pub fn run(shared: &Shared, fetch_tx: Sender<FetchCmd>) {
                             &format!("{} menit lagi menuju {}", cfg.pre_adzan_minutes, kind.label()),
                         );
                     }
-                    let _ = player.play(&path, cfg.volume, cfg.offset_secs());
+                    if let Err(e) = player.play_with_info(
+                        &path,
+                        cfg.volume,
+                        cfg.offset_secs(),
+                        PlayingInfo {
+                            label: format!("Pengingat {}", kind.label()),
+                            kind: Some(kind),
+                            is_auto: true,
+                        },
+                    ) {
+                        shared.logger.write(
+                            cfg.offset_secs(),
+                            "ERROR",
+                            &format!("Gagal memutar pengingat {}: {e}", kind.label()),
+                        );
+                    }
                 } else if diff > 120 {
                     shared.lock().skipped.insert(key);
                 }
@@ -325,9 +426,9 @@ pub fn run(shared: &Shared, fetch_tx: Sender<FetchCmd>) {
                     let (path, is_fallback) = resolve_audio(&data_dir, &cfg, kind);
                     shared.logger.write(
                         cfg.offset_secs(),
-                        "FIRE",
+                        "ADZAN-OTOMATIS",
                         &format!(
-                            "{} target {} nyata {} file {}{}",
+                            "Otomatis memutar adzan {} target {} nyata {} file {}{}",
                             kind.label(),
                             target_hhmm,
                             now_local.format("%H:%M:%S"),
@@ -341,7 +442,12 @@ pub fn run(shared: &Shared, fetch_tx: Sender<FetchCmd>) {
                             &format!("Telah masuk waktu {} ({})", kind.label(), target_hhmm),
                         );
                     }
-                    match player.play(&path, cfg.volume, cfg.offset_secs()) {
+                    let info = PlayingInfo {
+                        label: kind.label().to_string(),
+                        kind: Some(kind),
+                        is_auto: true,
+                    };
+                    match player.play_with_info(&path, cfg.volume, cfg.offset_secs(), info.clone()) {
                         Ok(()) => shared.clear_error(ErrKind::Audio),
                         Err(e) => {
                             if cfg.notify_on_error {
@@ -364,7 +470,7 @@ pub fn run(shared: &Shared, fetch_tx: Sender<FetchCmd>) {
                                         kind.label()
                                     ),
                                 );
-                                match player.play(&def, cfg.volume, cfg.offset_secs()) {
+                                match player.play_with_info(&def, cfg.volume, cfg.offset_secs(), info) {
                                     Ok(()) => shared.clear_error(ErrKind::Audio),
                                     Err(e2) => shared.report(
                                         ErrKind::Audio,

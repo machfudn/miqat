@@ -81,6 +81,27 @@ impl Logger {
             let _ = f.flush();
         }
     }
+
+    pub fn clear(&self) {
+        let mut slot = match self.file.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if slot.is_none() || self.path.as_os_str().is_empty() {
+            return;
+        }
+        *slot = None;
+        let backup = self.path.with_extension("log.1");
+        let _ = std::fs::remove_file(&backup);
+        if let Ok(f) = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&self.path)
+        {
+            *slot = Some(f);
+        }
+    }
 }
 
 #[cfg(test)]
