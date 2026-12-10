@@ -1,0 +1,51 @@
+name: Build & Release Windows
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Tests
+        run: cargo test --locked
+
+      - name: Build Release
+        run: cargo build --release --locked
+
+      - name: Package Zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\miqat-adzan.exe dist\
+          if (Test-Path pasang.bat) { Copy-Item pasang.bat dist\ }
+          if (Test-Path assets) { Copy-Item -Recurse assets dist\assets }
+          Compress-Archive -Path dist\* -DestinationPath miqat-adzan-windows-x64.zip -Force
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: miqat-adzan-windows-x64
+          path: miqat-adzan-windows-x64.zip
+
+      - name: Create Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: miqat-adzan-windows-x64.zip
