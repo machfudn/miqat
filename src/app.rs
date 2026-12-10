@@ -1,4 +1,4 @@
-use crate::audio::{default_audio_path, resolve_audio, Player};
+use crate::audio::{default_audio_path, resolve_audio, PlayingInfo};
 use crate::config::{Config, PrayerKind, ZONES};
 use crate::schedule::{City, FetchCmd};
 use crate::{ErrKind, Shared, ViewState};
@@ -6,6 +6,208 @@ use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use tray_icon::TrayIcon;
+
+pub fn apply_brutalist_theme(ctx: &egui::Context, dark_mode: bool) {
+    let theme = if dark_mode {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    };
+    let mut style = (*ctx.style_of(theme)).clone();
+    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+    style.spacing.button_padding = egui::vec2(12.0, 6.0);
+    style.spacing.window_margin = egui::Margin::same(12);
+
+    let (bg, card_bg, ink, accent) = if dark_mode {
+        (
+            egui::Color32::from_rgb(18, 18, 18),
+            egui::Color32::from_rgb(28, 28, 31),
+            egui::Color32::from_rgb(244, 243, 238),
+            egui::Color32::from_rgb(255, 230, 0),
+        )
+    } else {
+        (
+            egui::Color32::from_rgb(244, 243, 238),
+            egui::Color32::WHITE,
+            egui::Color32::from_rgb(17, 17, 17),
+            egui::Color32::from_rgb(255, 230, 0),
+        )
+    };
+
+    let mut v = if dark_mode {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    v.panel_fill = bg;
+    v.window_fill = bg;
+    v.faint_bg_color = card_bg;
+    v.extreme_bg_color = if dark_mode {
+        egui::Color32::from_rgb(14, 14, 16)
+    } else {
+        egui::Color32::WHITE
+    };
+    v.override_text_color = Some(ink);
+    v.weak_text_color = Some(if dark_mode {
+        egui::Color32::from_rgb(184, 184, 194)
+    } else {
+        egui::Color32::from_rgb(74, 74, 82)
+    });
+    v.selection.bg_fill = if dark_mode {
+        egui::Color32::from_rgb(56, 56, 66)
+    } else {
+        accent
+    };
+    v.selection.stroke = egui::Stroke::new(2.0, if dark_mode { accent } else { ink });
+    v.window_corner_radius = egui::CornerRadius::ZERO;
+    v.window_stroke = egui::Stroke::new(2.0, ink);
+
+    let border = egui::Stroke::new(2.0, ink);
+    for w in [
+        &mut v.widgets.noninteractive,
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+    ] {
+        w.corner_radius = egui::CornerRadius::ZERO;
+        w.bg_stroke = border;
+        w.fg_stroke = egui::Stroke::new(1.5, ink);
+    }
+    v.widgets.noninteractive.bg_fill = card_bg;
+    v.widgets.inactive.bg_fill = card_bg;
+    v.widgets.open.bg_fill = card_bg;
+    v.widgets.open.fg_stroke = egui::Stroke::new(1.5, ink);
+    if dark_mode {
+        let hover_bg = egui::Color32::from_rgb(46, 46, 54);
+        let active_bg = egui::Color32::from_rgb(58, 58, 68);
+        v.widgets.hovered.bg_fill = hover_bg;
+        v.widgets.hovered.bg_stroke = egui::Stroke::new(2.0, accent);
+        v.widgets.hovered.fg_stroke = egui::Stroke::new(2.0, ink);
+        v.widgets.active.bg_fill = active_bg;
+        v.widgets.active.bg_stroke = egui::Stroke::new(2.0, accent);
+        v.widgets.active.fg_stroke = egui::Stroke::new(2.0, ink);
+    } else {
+        v.widgets.hovered.bg_fill = accent;
+        v.widgets.hovered.fg_stroke = egui::Stroke::new(2.0, ink);
+        v.widgets.active.bg_fill = accent;
+        v.widgets.active.fg_stroke = egui::Stroke::new(2.0, ink);
+    }
+
+    style.visuals = v.clone();
+    ctx.set_style_of(theme, style);
+    ctx.set_visuals(v);
+}
+
+pub fn brutalist_card(ui: &mut egui::Ui, dark_mode: bool, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let (card_bg, ink) = if dark_mode {
+        (
+            egui::Color32::from_rgb(28, 28, 31),
+            egui::Color32::from_rgb(244, 243, 238),
+        )
+    } else {
+        (egui::Color32::WHITE, egui::Color32::from_rgb(17, 17, 17))
+    };
+    egui::Frame::new()
+        .fill(card_bg)
+        .stroke(egui::Stroke::new(2.0, ink))
+        .corner_radius(egui::CornerRadius::ZERO)
+        .inner_margin(egui::Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            add_contents(ui);
+        });
+    ui.add_space(8.0);
+}
+
+pub fn calendar_date_picker(ui: &mut egui::Ui, id: &str, date_opt: &mut Option<String>) {
+    use chrono::Datelike;
+    let today = chrono::Local::now().date_naive();
+    let selected = date_opt
+        .as_deref()
+        .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+    let btn_text = selected
+        .map(|d| d.format("%d-%m-%Y").to_string())
+        .unwrap_or_else(|| "Pilih Tanggal".to_string());
+
+    let state_id = ui.make_persistent_id(id);
+    let mut view_ym: (i32, u32) = ui.ctx().data_mut(|d| {
+        d.get_temp::<(i32, u32)>(state_id)
+            .unwrap_or_else(|| {
+                let base = selected.unwrap_or(today);
+                (base.year(), base.month())
+            })
+    });
+
+    ui.menu_button(btn_text, |ui| {
+        let (y, m) = view_ym;
+        let month_names = [
+            "Januari", "Februari", "Maret", "April", "Mei", "Juni",
+            "Juli", "Agustus", "September", "Oktober", "November", "Desember",
+        ];
+        let m_name = month_names.get((m.saturating_sub(1)) as usize).copied().unwrap_or("");
+        ui.horizontal(|ui| {
+            if ui.button("<").clicked() {
+                view_ym = if m == 1 { (y - 1, 12) } else { (y, m - 1) };
+            }
+            ui.label(egui::RichText::new(format!("{m_name} {y}")).strong());
+            if ui.button(">").clicked() {
+                view_ym = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+            }
+        });
+        ui.separator();
+
+        let first_day = chrono::NaiveDate::from_ymd_opt(y, m, 1).unwrap_or(today);
+        let start_wd = first_day.weekday().num_days_from_monday() as usize;
+        let next_m = if m == 12 {
+            chrono::NaiveDate::from_ymd_opt(y + 1, 1, 1)
+        } else {
+            chrono::NaiveDate::from_ymd_opt(y, m + 1, 1)
+        };
+        let days_in_month = next_m
+            .map(|nm| nm.signed_duration_since(first_day).num_days() as u32)
+            .unwrap_or(30);
+
+        egui::Grid::new(format!("{id}_grid")).spacing([4.0, 4.0]).show(ui, |ui| {
+            for h in ["Sn", "Sl", "Rb", "Km", "Jm", "Sb", "Mg"] {
+                ui.label(egui::RichText::new(h).strong());
+            }
+            ui.end_row();
+            for _ in 0..start_wd {
+                ui.label("");
+            }
+            let mut col = start_wd;
+            for day in 1..=days_in_month {
+                if let Some(d) = chrono::NaiveDate::from_ymd_opt(y, m, day) {
+                    let is_sel = selected == Some(d);
+                    if ui.add(egui::Button::selectable(is_sel, format!("{day:02}"))).clicked() {
+                        *date_opt = Some(d.format("%Y-%m-%d").to_string());
+                        ui.close();
+                    }
+                }
+                col += 1;
+                if col == 7 {
+                    ui.end_row();
+                    col = 0;
+                }
+            }
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.button("Hari Ini").clicked() {
+                *date_opt = Some(today.format("%Y-%m-%d").to_string());
+                view_ym = (today.year(), today.month());
+                ui.close();
+            }
+            if ui.button("Kosongkan").clicked() {
+                *date_opt = None;
+                ui.close();
+            }
+        });
+    });
+
+    ui.ctx().data_mut(|d| d.insert_temp(state_id, view_ym));
+}
 
 pub fn display_error(view: &ViewState) -> Option<(ErrKind, String)> {
     if !view.err_system.is_empty() {
@@ -24,6 +226,39 @@ fn potong(s: &str, n: usize) -> String {
         s.to_string()
     } else {
         s.chars().take(n).collect()
+    }
+}
+
+const WEEKDAY_LABELS: [&str; 7] = ["Sen", "Sel", "Rab", "Kam", "Jum", "Sab", "Min"];
+
+fn fmt_short_date(s: &str) -> Option<String> {
+    chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok().map(|nd| nd.format("%d-%m").to_string())
+}
+
+fn weekday_summary(weekdays: &[u8]) -> String {
+    let mut sorted: Vec<u8> = weekdays.iter().copied().filter(|w| *w < 7).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    if sorted.is_empty() || sorted.len() == 7 {
+        return "Setiap hari".to_string();
+    }
+    let shown: Vec<&str> = sorted.iter().take(3).map(|w| WEEKDAY_LABELS[*w as usize]).collect();
+    if sorted.len() > 3 {
+        format!("{}, …+{}", shown.join(", "), sorted.len() - 3)
+    } else {
+        shown.join(", ")
+    }
+}
+
+fn date_range_summary(start: &Option<String>, end: &Option<String>) -> String {
+    match (start.as_deref(), end.as_deref()) {
+        (Some(s), Some(e)) => match (fmt_short_date(s), fmt_short_date(e)) {
+            (Some(a), Some(b)) => format!("{a} s/d {b}"),
+            _ => "Semua".to_string(),
+        },
+        (Some(s), None) => fmt_short_date(s).map(|a| format!("dari {a}")).unwrap_or_else(|| "Semua".to_string()),
+        (None, Some(e)) => fmt_short_date(e).map(|b| format!("sampai {b}")).unwrap_or_else(|| "Semua".to_string()),
+        (None, None) => "Semua".to_string(),
     }
 }
 
@@ -96,13 +331,14 @@ pub struct MiqatApp {
     last_tooltip: String,
     browse_status: String,
     active_menu: MenuSection,
-    test_player: Player,
     geo_q: String,
     geo_results: Vec<City>,
     geo_status: String,
     diag_status: String,
-    playing_label: String,
     update_url: String,
+    custom_expanded: Option<usize>,
+    custom_delete_confirm: Option<usize>,
+    seek_preview: Option<f32>,
 }
 
 impl MiqatApp {
@@ -123,7 +359,6 @@ impl MiqatApp {
                 g.config.provinsi.clone(),
             )
         };
-        let test_player = Player::new(shared.logger.clone());
         Self {
             shared,
             fetch_tx,
@@ -145,13 +380,14 @@ impl MiqatApp {
             last_tooltip: String::new(),
             browse_status: String::new(),
             active_menu: MenuSection::JadwalSholat,
-            test_player,
             geo_q: String::new(),
             geo_results: Vec::new(),
             geo_status: String::new(),
             diag_status: String::new(),
-            playing_label: String::new(),
             update_url: String::new(),
+            custom_expanded: None,
+            custom_delete_confirm: None,
+            seek_preview: None,
         }
     }
 
@@ -195,15 +431,34 @@ impl MiqatApp {
     }
 
     fn do_test(&mut self, kind: PrayerKind) {
+        if self.shared.player.is_playing()
+            && self
+                .shared
+                .player
+                .playing_info()
+                .map(|i| i.is_auto)
+                .unwrap_or(false)
+        {
+            self.browse_status = "Sedang memutar adzan otomatis; hentikan dulu jika ingin memutar manual.".to_string();
+            return;
+        }
         let (data_dir, cfg) = {
             let g = self.shared.lock();
             (g.exe_dir.join("data"), g.config.clone())
         };
         let (path, _fb) = resolve_audio(&data_dir, &cfg, kind);
         let off = cfg.offset_secs();
-        self.playing_label = kind.label().to_string();
-        self.shared.logger.write(off, "TEST", &format!("Mainkan {}", kind.label()));
-        match self.test_player.play(&path, cfg.volume, off) {
+        self.shared.logger.write(
+            off,
+            "ADZAN-MANUAL",
+            &format!("Manual memutar adzan {} file {}", kind.label(), path.display()),
+        );
+        let info = PlayingInfo {
+            label: kind.label().to_string(),
+            kind: Some(kind),
+            is_auto: false,
+        };
+        match self.shared.player.play_with_info(&path, cfg.volume, off, info) {
             Ok(()) => {
                 self.shared.clear_error(ErrKind::Audio);
                 self.browse_status = format!("Tes bunyi {} berhasil", kind.label());
@@ -213,7 +468,7 @@ impl MiqatApp {
                 self.shared.report(
                     ErrKind::Audio,
                     Some(&format!("Tes bunyi {label} gagal")),
-                    format!("tes bunyi {label}: {e}"),
+                    format!("manual adzan {label} gagal: {e}"),
                 );
                 self.browse_status = format!("Tes bunyi {label} gagal: {e}");
             }
@@ -354,6 +609,20 @@ impl eframe::App for MiqatApp {
             let id = ev.id.as_ref();
             match id {
                 "show" => self.show_window(ctx),
+                "tray_pause" => {
+                    let off = self.shared.lock().config.offset_secs();
+                    if self.shared.player.is_playing() {
+                        if self.shared.player.is_paused() {
+                            self.shared.player.resume(off);
+                        } else {
+                            self.shared.player.pause(off);
+                        }
+                    }
+                }
+                "tray_stop" => {
+                    let off = self.shared.lock().config.offset_secs();
+                    self.shared.player.stop(off);
+                }
                 "menu_jadwal" => {
                     self.active_menu = MenuSection::JadwalSholat;
                     self.show_window(ctx);
@@ -479,29 +748,12 @@ impl eframe::App for MiqatApp {
 
         let data_dir = exe_dir.join("data");
 
-        let mut visuals = if self.cfg.dark_mode {
-            let mut v = egui::Visuals::dark();
-            v.panel_fill = egui::Color32::from_rgb(24, 24, 27);
-            v.window_fill = egui::Color32::from_rgb(24, 24, 27);
-            v.override_text_color = Some(egui::Color32::from_rgb(235, 235, 240));
-            v
-        } else {
-            let mut v = egui::Visuals::light();
-            v.panel_fill = egui::Color32::from_rgb(245, 244, 240);
-            v.window_fill = egui::Color32::from_rgb(245, 244, 240);
-            v.override_text_color = Some(egui::Color32::from_rgb(28, 28, 30));
-            v
-        };
-        visuals.widgets.noninteractive.fg_stroke.color = if self.cfg.dark_mode {
-            egui::Color32::from_rgb(225, 225, 230)
-        } else {
-            egui::Color32::from_rgb(35, 35, 40)
-        };
-        ctx.set_visuals(visuals);
+        apply_brutalist_theme(&ctx, self.cfg.dark_mode);
 
         egui::Panel::left("sidebar")
-            .resizable(false)
-            .default_size(150.0)
+            .resizable(true)
+            .default_size(180.0)
+            .size_range(150.0..=300.0)
             .show(ui, |ui| {
                 ui.add_space(6.0);
                 ui.heading("Miqat");
@@ -512,24 +764,64 @@ impl eframe::App for MiqatApp {
                 ui.selectable_value(&mut self.active_menu, MenuSection::AudioPengingat, "Audio & Pengingat");
                 ui.selectable_value(&mut self.active_menu, MenuSection::Sistem, "Notifikasi & Log");
                 ui.separator();
-                if self.test_player.is_playing() {
-                    ui.label(format!("Memutar: {}", if self.playing_label.is_empty() { "Audio" } else { &self.playing_label }));
+                if self.shared.player.is_playing() {
+                    let off = self.shared.lock().config.offset_secs();
+                    let label = self
+                        .shared
+                        .player
+                        .playing_info()
+                        .map(|i| format!("{} ({})", i.label, i.mode_str()))
+                        .unwrap_or_else(|| "Audio".to_string());
+                    ui.label(format!("Memutar: {label}"));
+
+                    let dur_ms = self.shared.player.duration_ms();
+                    let pos_ms = self.shared.player.position_ms().min(dur_ms);
+                    let dur_sec = (dur_ms as f32 / 1000.0).max(1.0);
+                    let mut slider_sec = self.seek_preview.unwrap_or(pos_ms as f32 / 1000.0);
+
+                    let resp = ui.add(
+                        egui::Slider::new(&mut slider_sec, 0.0..=dur_sec)
+                            .show_value(false),
+                    );
+                    if resp.dragged() || resp.changed() {
+                        self.seek_preview = Some(slider_sec);
+                    }
+                    if resp.drag_stopped() || (resp.clicked() && !resp.dragged()) {
+                        self.shared.player.seek((slider_sec * 1000.0) as u64);
+                        self.seek_preview = None;
+                    } else if !resp.dragged() {
+                        self.seek_preview = None;
+                    }
+
+                    let fmt_time = |secs: u64| -> String {
+                        format!("{:02}:{:02}", secs / 60, secs % 60)
+                    };
+                    let cur_s = (slider_sec as u64).min(dur_ms / 1000);
+                    let tot_s = dur_ms / 1000;
+                    ui.label(
+                        egui::RichText::new(format!("{} / {}", fmt_time(cur_s), fmt_time(tot_s)))
+                            .small()
+                            .monospace(),
+                    );
+
                     ui.horizontal(|ui| {
-                        if self.test_player.is_paused() {
+                        if self.shared.player.is_paused() {
                             if ui.button("Lanjutkan").clicked() {
-                                self.test_player.resume();
+                                self.shared.player.resume(off);
                             }
                         } else if ui.button("Jeda").clicked() {
-                            self.test_player.pause();
+                            self.shared.player.pause(off);
                         }
                         if ui.button("Berhenti").clicked() {
-                            self.test_player.stop();
+                            self.shared.player.stop(off);
                         }
                     });
+                } else {
+                    self.seek_preview = None;
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.add_space(6.0);
-                    let tema_lbl = if self.cfg.dark_mode { "Tema: Broken Black" } else { "Tema: Broken White" };
+                    let tema_lbl = if self.cfg.dark_mode { "Tema: Dark" } else { "Tema: Light" };
                     if ui.button(tema_lbl).clicked() {
                         self.cfg.dark_mode = !self.cfg.dark_mode;
                     }
@@ -537,8 +829,8 @@ impl eframe::App for MiqatApp {
                         || !view.err_audio.is_empty()
                         || !view.err_fetch.is_empty();
                     if !has_err {
-                        ui.label(egui::RichText::new("● Status: Normal").small().color(egui::Color32::from_rgb(80, 180, 100)));
-                    } else if ui.link(egui::RichText::new("● Ada Error (Lihat Log)").small().color(egui::Color32::from_rgb(230, 90, 90))).clicked() {
+                        ui.label(egui::RichText::new("● Status: Normal").size(13.5).strong().color(egui::Color32::from_rgb(80, 180, 100)));
+                    } else if ui.link(egui::RichText::new("● Ada Error (Lihat Log)").size(13.5).strong().color(egui::Color32::from_rgb(230, 90, 90))).clicked() {
                         self.active_menu = MenuSection::Sistem;
                     }
                     ui.separator();
@@ -563,16 +855,22 @@ impl eframe::App for MiqatApp {
             }
             if let Some(at) = &view.cache_at {
                 let raw = at.strip_prefix("cache ").unwrap_or(at.as_str());
-                let formatted_at = if raw.len() >= 10 {
+                let formatted_at = if raw.len() >= 16 {
+                    if let Ok(nd) = chrono::NaiveDate::parse_from_str(&raw[..10], "%Y-%m-%d") {
+                        format!("{}{}", nd.format("%d-%m-%Y"), &raw[10..16])
+                    } else {
+                        raw.to_string()
+                    }
+                } else if raw.len() >= 10 {
                     if let Ok(nd) = chrono::NaiveDate::parse_from_str(&raw[..10], "%Y-%m-%d") {
                         format!("{}{}", nd.format("%d-%m-%Y"), &raw[10..])
                     } else {
-                        at.clone()
+                        raw.to_string()
                     }
                 } else {
-                    at.clone()
+                    raw.to_string()
                 };
-                ui.label(format!("Cache diambil: {formatted_at}"));
+                ui.label(format!("Data diambil: {formatted_at}"));
             }
             if !view.status.is_empty() {
                 ui.label(&view.status);
@@ -612,8 +910,7 @@ impl eframe::App for MiqatApp {
 
             // Berikutnya + countdown (Hero Card).
             if let Some(today) = &view.today {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
+                brutalist_card(ui, self.cfg.dark_mode, |ui| {
                     if let Some((k, jam, cd)) = self.next_prayer(today, &shared_cfg.timezone) {
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
@@ -664,9 +961,41 @@ impl eframe::App for MiqatApp {
                         }
                         ui.label(jam);
                         if let Some(k) = pk {
-                            if ui.button("Mainkan").clicked() {
-                                test_click = Some(*k);
-                            }
+                            let is_this_playing = self.shared.player.is_playing()
+                                && self
+                                    .shared
+                                    .player
+                                    .playing_info()
+                                    .and_then(|i| i.kind)
+                                    == Some(*k);
+                            let is_auto_playing = self.shared.player.is_playing()
+                                && self
+                                    .shared
+                                    .player
+                                    .playing_info()
+                                    .map(|i| i.is_auto)
+                                    .unwrap_or(false);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(!is_auto_playing, egui::Button::new("Mainkan"))
+                                    .clicked()
+                                {
+                                    test_click = Some(*k);
+                                }
+                                if is_this_playing {
+                                    let off = self.shared.lock().config.offset_secs();
+                                    if self.shared.player.is_paused() {
+                                        if ui.button("Lanjutkan").clicked() {
+                                            self.shared.player.resume(off);
+                                        }
+                                    } else if ui.button("Jeda").clicked() {
+                                        self.shared.player.pause(off);
+                                    }
+                                    if ui.button("Berhenti").clicked() {
+                                        self.shared.player.stop(off);
+                                    }
+                                }
+                            });
                         } else {
                             ui.label("");
                         }
@@ -701,8 +1030,38 @@ impl eframe::App for MiqatApp {
                     if ui.button("Pilih Berkas…").clicked() {
                         browse_click = Some(k);
                     }
-                    if ui.button("Mainkan").clicked() {
+                    let is_auto_playing = self.shared.player.is_playing()
+                        && self
+                            .shared
+                            .player
+                            .playing_info()
+                            .map(|i| i.is_auto)
+                            .unwrap_or(false);
+                    if ui
+                        .add_enabled(!is_auto_playing, egui::Button::new("Mainkan"))
+                        .clicked()
+                    {
                         test_click2 = Some(k);
+                    }
+                    let is_this_playing = self.shared.player.is_playing()
+                        && self
+                            .shared
+                            .player
+                            .playing_info()
+                            .and_then(|i| i.kind)
+                            == Some(k);
+                    if is_this_playing {
+                        let off = self.shared.lock().config.offset_secs();
+                        if self.shared.player.is_paused() {
+                            if ui.button("Lanjutkan").clicked() {
+                                self.shared.player.resume(off);
+                            }
+                        } else if ui.button("Jeda").clicked() {
+                            self.shared.player.pause(off);
+                        }
+                        if ui.button("Berhenti").clicked() {
+                            self.shared.player.stop(off);
+                        }
                     }
                 });
             }
@@ -941,7 +1300,7 @@ impl eframe::App for MiqatApp {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.geo_q)
                                 .desired_width(220.0)
-                                .hint_text("Contoh: Cipayung, Jakarta Timur"),
+                                .hint_text("Contoh: Utan Kayu, Jakarta Timur"),
                         );
                         if ui.button("Cari Koordinat").clicked() {
                             let agent = ureq::Agent::new_with_defaults();
@@ -963,13 +1322,16 @@ impl eframe::App for MiqatApp {
                         let mut picked_geo: Option<City> = None;
                         egui::ScrollArea::vertical()
                             .id_salt("geo_results")
-                            .max_height(110.0)
+                            .max_height(180.0)
+                            .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                for c in &self.geo_results {
-                                    if ui.button(format!("{} ({:.4}, {:.4})", c.name, c.lat, c.lng)).clicked() {
-                                        picked_geo = Some(c.clone());
+                                ui.horizontal_wrapped(|ui| {
+                                    for c in &self.geo_results {
+                                        if ui.button(format!("{} ({:.4}, {:.4})", c.name, c.lat, c.lng)).clicked() {
+                                            picked_geo = Some(c.clone());
+                                        }
                                     }
-                                }
+                                });
                             });
                         if let Some(c) = picked_geo {
                             self.cfg.kota_provider = "aladhan".to_string();
@@ -1116,8 +1478,237 @@ impl eframe::App for MiqatApp {
 
                     }
                     if self.active_menu == MenuSection::JadwalKhusus {
-                    ui.heading("Jadwal Khusus (Non-Sholat)");
-                    ui.separator();
+                        ui.heading("Jadwal Khusus (Non-Sholat)");
+                        ui.separator();
+
+                        // Render list ringkas
+                        let mut to_remove: Option<usize> = None;
+
+                        for (idx, ev) in self.cfg.custom_events.iter_mut().enumerate() {
+                            let is_expanded = self.custom_expanded == Some(idx);
+                            let is_delete_confirm = self.custom_delete_confirm == Some(idx);
+
+                            // Kalau ada confirm hapus item lain, sembunyikan item ini
+                            if self.custom_delete_confirm.is_some() && !is_delete_confirm {
+                                continue;
+                            }
+
+                            brutalist_card(ui, self.cfg.dark_mode, |ui| {
+                                if is_delete_confirm {
+                                    // Baris konfirmasi hapus inline
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!("Hapus \"{}\"?", ev.title))
+                                                .color(egui::Color32::from_rgb(220, 60, 60))
+                                                .strong(),
+                                        );
+                                        if ui.button("Ya, hapus").clicked() {
+                                            to_remove = Some(idx);
+                                        }
+                                        if ui.button("Batal").clicked() {
+                                            self.custom_delete_confirm = None;
+                                        }
+                                    });
+                                    return;
+                                }
+
+                                // Baris ringkas - klik label judul/jam/badge toggle expand
+                                let mut clicked_row = false;
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(&mut ev.enabled, "");
+
+                                    let title_label = egui::Label::new(
+                                        egui::RichText::new(&ev.title).strong().monospace(),
+                                    )
+                                    .truncate()
+                                    .sense(egui::Sense::click());
+                                    if ui.add_sized([200.0, 20.0], title_label).clicked() {
+                                        clicked_row = true;
+                                    }
+
+                                    let time_label = egui::Label::new(
+                                        egui::RichText::new(&ev.time)
+                                            .monospace()
+                                            .color(if self.cfg.dark_mode { egui::Color32::from_rgb(180, 180, 180) } else { egui::Color32::from_rgb(80, 80, 80) }),
+                                    )
+                                    .sense(egui::Sense::click());
+                                    if ui.add(time_label).clicked() {
+                                        clicked_row = true;
+                                    }
+
+                                    let wd_sum = weekday_summary(&ev.weekdays);
+                                    let date_sum = date_range_summary(&ev.start_date, &ev.end_date);
+                                    let badge_label = egui::Label::new(
+                                        egui::RichText::new(format!("{} • {}", wd_sum, date_sum))
+                                            .small()
+                                            .color(if self.cfg.dark_mode { egui::Color32::from_rgb(140, 140, 140) } else { egui::Color32::from_rgb(100, 100, 100) }),
+                                    )
+                                    .sense(egui::Sense::click());
+                                    if ui.add(badge_label).clicked() {
+                                        clicked_row = true;
+                                    }
+
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.button("Hapus").clicked() {
+                                            self.custom_delete_confirm = Some(idx);
+                                            self.custom_expanded = None;
+                                        }
+                                        if ui.button(if is_expanded { "▾" } else { "▸" }).clicked() {
+                                            clicked_row = true;
+                                        }
+                                    });
+                                });
+
+                                if clicked_row {
+                                    self.custom_expanded = if is_expanded { None } else { Some(idx) };
+                                    self.custom_delete_confirm = None;
+                                }
+
+                                // Panel expand
+                                if is_expanded {
+                                    ui.add_space(8.0);
+                                    ui.separator();
+                                    ui.add_space(4.0);
+
+                                    egui::Grid::new(format!("custom_expand_grid_{idx}"))
+                                        .num_columns(2)
+                                        .spacing([12.0, 6.0])
+                                        .min_col_width(100.0)
+                                        .show(ui, |ui| {
+                                            // Judul
+                                            ui.label("Judul:");
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut ev.title)
+                                                    .desired_width(f32::INFINITY)
+                                                    .hint_text("Judul jadwal"),
+                                            );
+                                            ui.end_row();
+
+                                            // Jam: HH dan MM combo side-by-side
+                                            ui.label("Jam:");
+                                            ui.horizontal(|ui| {
+                                                let (mut hh, mut mm) = ev
+                                                    .time
+                                                    .split_once(':')
+                                                    .and_then(|(h, m)| Some((h.parse::<u32>().ok()?, m.parse::<u32>().ok()?)))
+                                                    .unwrap_or((8, 0));
+                                                egui::ComboBox::from_id_salt(format!("ev_hh_{idx}"))
+                                                    .width(52.0)
+                                                    .selected_text(format!("{hh:02}"))
+                                                    .show_ui(ui, |ui| {
+                                                        for h in 0..24 {
+                                                            ui.selectable_value(&mut hh, h, format!("{h:02}"));
+                                                        }
+                                                    });
+                                                ui.label(":");
+                                                egui::ComboBox::from_id_salt(format!("ev_mm_{idx}"))
+                                                    .width(52.0)
+                                                    .selected_text(format!("{mm:02}"))
+                                                    .show_ui(ui, |ui| {
+                                                        for m in 0..60 {
+                                                            ui.selectable_value(&mut mm, m, format!("{m:02}"));
+                                                        }
+                                                    });
+                                                ev.time = format!("{hh:02}:{mm:02}");
+                                            });
+                                            ui.end_row();
+
+                                            // Mode Jadwal: Rutin (Hari) vs Rentang Tanggal
+                                            let mut use_date_range = ev.start_date.is_some() || ev.end_date.is_some();
+                                            ui.label("Mode:");
+                                            ui.horizontal(|ui| {
+                                                if ui.add(egui::Button::selectable(!use_date_range, "Rutin (Hari)")).clicked() {
+                                                    use_date_range = false;
+                                                    ev.start_date = None;
+                                                    ev.end_date = None;
+                                                }
+                                                if ui.add(egui::Button::selectable(use_date_range, "Rentang Tanggal")).clicked() {
+                                                    use_date_range = true;
+                                                    ev.weekdays.clear();
+                                                    if ev.start_date.is_none() {
+                                                        ev.start_date = Some(chrono::Local::now().date_naive().format("%Y-%m-%d").to_string());
+                                                    }
+                                                }
+                                            });
+                                            ui.end_row();
+
+                                            if !use_date_range {
+                                                ui.label("Hari:");
+                                                ui.horizontal_wrapped(|ui| {
+                                                    if ev.weekdays.is_empty() {
+                                                        ui.label(
+                                                            egui::RichText::new("Semua hari (klik chip untuk pilih khusus):")
+                                                                .small()
+                                                                .color(if self.cfg.dark_mode { egui::Color32::from_rgb(184, 184, 194) } else { egui::Color32::from_rgb(74, 74, 82) }),
+                                                        );
+                                                    }
+                                                    for (wd_idx, wd_label) in WEEKDAY_LABELS.iter().enumerate() {
+                                                        let is_selected = !ev.weekdays.is_empty() && ev.weekdays.contains(&(wd_idx as u8));
+                                                        if ui.add(egui::Button::selectable(is_selected, *wd_label)).clicked() {
+                                                            if is_selected {
+                                                                ev.weekdays.retain(|w| *w != wd_idx as u8);
+                                                            } else {
+                                                                ev.weekdays.push(wd_idx as u8);
+                                                            }
+                                                        }
+                                                    }
+                                                });
+                                                ui.end_row();
+                                            } else {
+                                                ui.label("Dari:");
+                                                calendar_date_picker(ui, &format!("cal_from_{idx}"), &mut ev.start_date);
+                                                ui.end_row();
+
+                                                ui.label("Sampai:");
+                                                calendar_date_picker(ui, &format!("cal_to_{idx}"), &mut ev.end_date);
+                                                ui.end_row();
+                                            }
+
+                                            // Audio
+                                            ui.label("Audio:");
+                                            ui.horizontal(|ui| {
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut ev.audio_path)
+                                                        .desired_width((ui.available_width() - 90.0).max(120.0))
+                                                        .hint_text("Kosong = audio bawaan"),
+                                                );
+                                                if ui.button("Pilih...").clicked() {
+                                                    if let Some(p) = rfd::FileDialog::new()
+                                                        .add_filter("Audio", &["wav", "mp3", "ogg", "flac"])
+                                                        .pick_file()
+                                                    {
+                                                        ev.audio_path = p.to_string_lossy().to_string();
+                                                    }
+                                                }
+                                            });
+                                            ui.end_row();
+
+                                            // Validasi ringan: start <= end
+                                            if let (Some(s), Some(e)) = (ev.start_date.as_deref(), ev.end_date.as_deref()) {
+                                                if s > e {
+                                                    ui.label("");
+                                                    ui.label(
+                                                        egui::RichText::new("⚠ Tanggal mulai harus ≤ tanggal akhir")
+                                                            .small()
+                                                            .color(egui::Color32::from_rgb(220, 60, 60)),
+                                                    );
+                                                    ui.end_row();
+                                                }
+                                            }
+                                        });
+
+                                    ui.add_space(4.0);
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.button("Tutup").clicked() {
+                                            self.custom_expanded = None;
+                                        }
+                                    });
+                                }
+                            });
+                        }
+
+                        // Tombol tambah di bawah list
+                        ui.add_space(8.0);
                         if ui.button("+ Tambah Jadwal Custom").clicked() {
                             let id = format!(
                                 "custom_{}",
@@ -1136,67 +1727,19 @@ impl eframe::App for MiqatApp {
                                 audio_path: String::new(),
                                 enabled: true,
                             });
+                            self.custom_expanded = Some(self.cfg.custom_events.len() - 1);
+                            self.custom_delete_confirm = None;
                         }
-                        let mut remove_idx: Option<usize> = None;
-                        for (idx, ev) in self.cfg.custom_events.iter_mut().enumerate() {
-                            ui.group(|ui| {
-                                ui.horizontal(|ui| {
-                                    ui.checkbox(&mut ev.enabled, "");
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut ev.title)
-                                            .desired_width(160.0)
-                                            .hint_text("Judul jadwal"),
-                                    );
-                                    ui.label("Jam:");
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut ev.time)
-                                            .desired_width(55.0)
-                                            .hint_text("HH:MM"),
-                                    );
-                                    if ui.button("Hapus").clicked() {
-                                        remove_idx = Some(idx);
-                                    }
-                                });
-                                ui.horizontal(|ui| {
-                                    let mut s = ev.start_date.clone().unwrap_or_default();
-                                    let mut e = ev.end_date.clone().unwrap_or_default();
-                                    ui.label("Dari:");
-                                    if ui.add(
-                                        egui::TextEdit::singleline(&mut s)
-                                            .desired_width(90.0)
-                                            .hint_text("YYYY-MM-DD"),
-                                    ).changed() {
-                                        ev.start_date = if s.trim().is_empty() { None } else { Some(s) };
-                                    }
-                                    ui.label("Sampai:");
-                                    if ui.add(
-                                        egui::TextEdit::singleline(&mut e)
-                                            .desired_width(90.0)
-                                            .hint_text("YYYY-MM-DD"),
-                                    ).changed() {
-                                        ev.end_date = if e.trim().is_empty() { None } else { Some(e) };
-                                    }
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label("Audio:");
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut ev.audio_path)
-                                            .desired_width(220.0)
-                                            .hint_text("Kosong = audio bawaan"),
-                                    );
-                                    if ui.button("Pilih...").clicked() {
-                                        if let Some(p) = rfd::FileDialog::new()
-                                            .add_filter("Audio", &["wav", "mp3", "ogg", "flac"])
-                                            .pick_file()
-                                        {
-                                            ev.audio_path = p.to_string_lossy().to_string();
-                                        }
-                                    }
-                                });
-                            });
-                        }
-                        if let Some(idx) = remove_idx {
+
+                        if let Some(idx) = to_remove {
                             self.cfg.custom_events.remove(idx);
+                            // Adjust expanded index
+                            if let Some(exp) = self.custom_expanded {
+                                if exp >= idx {
+                                    self.custom_expanded = if exp == 0 { None } else { Some(exp - 1) };
+                                }
+                            }
+                            self.custom_delete_confirm = None;
                         }
                     }
 
@@ -1304,21 +1847,31 @@ impl eframe::App for MiqatApp {
                             }
                         });
                         ui.add_space(4.0);
-                        ui.label("Log Terbaru (data/app.log):");
-                        let log_path = data_dir.join("app.log");
-                        let log_tail = std::fs::read_to_string(&log_path)
-                            .map(|s| {
-                                let lines: Vec<&str> = s.lines().collect();
-                                let start = lines.len().saturating_sub(25);
-                                lines[start..].join("\n")
-                            })
-                            .unwrap_or_else(|_| "(Belum ada log)".to_string());
-                        egui::ScrollArea::vertical()
-                            .id_salt("log_viewer")
-                            .max_height(140.0)
-                            .show(ui, |ui| {
-                                ui.monospace(log_tail);
+                        brutalist_card(ui, self.cfg.dark_mode, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Log Terbaru (data/app.log):");
+                                if ui.button("Hapus Log").clicked() {
+                                    self.shared.logger.clear();
+                                    self.browse_status = "Log berhasil dihapus".to_string();
+                                }
                             });
+                            let log_path = data_dir.join("app.log");
+                            let log_tail = std::fs::read_to_string(&log_path)
+                                .map(|s| {
+                                    let lines: Vec<&str> = s.lines().collect();
+                                    let start = lines.len().saturating_sub(25);
+                                    lines[start..].join("\n")
+                                })
+                                .unwrap_or_else(|_| "(Belum ada log)".to_string());
+                            let log_h = (ui.available_height() - 70.0).max(240.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("log_viewer")
+                                .max_height(log_h)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.monospace(log_tail);
+                                });
+                        });
                     }
 
                     // Simpan.
@@ -1376,36 +1929,41 @@ impl eframe::App for MiqatApp {
             ui.separator();
 
             // Tabel bulan ini.
-            ui.label(egui::RichText::new(format!(
-                "Jadwal bulan ini{}",
-                if view.month_label.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", view.month_label)
-                }
-            )).strong());
-            let hari_ini = self.now_local(&shared_cfg.timezone).format("%Y-%m-%d").to_string();
-            egui::ScrollArea::vertical()
-                .max_height(220.0)
-                .id_salt("bulan_ini")
-                .show(ui, |ui| {
-                    egui::Grid::new("bulan_ini")
-                        .striped(true)
-                        .show(ui, |ui| {
-                            for h in ["Tanggal", "Subuh", "Dzuhur", "Ashar", "Maghrib", "Isya"] {
+            brutalist_card(ui, self.cfg.dark_mode, |ui| {
+                ui.label(egui::RichText::new(format!(
+                    "Jadwal bulan ini{}",
+                    if view.month_label.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", view.month_label)
+                    }
+                )).strong());
+                let hari_ini = self.now_local(&shared_cfg.timezone).format("%Y-%m-%d").to_string();
+                let col_w = (ui.available_width() / 7.0 - 12.0).max(70.0);
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .id_salt("bulan_ini")
+                    .show(ui, |ui| {
+                        egui::Grid::new("bulan_ini")
+                            .striped(true)
+                            .min_col_width(col_w)
+                            .show(ui, |ui| {
+                            for h in ["Tanggal", "Subuh", "Dzuhur", "Ashar", "Maghrib", "Isya", "Custom"] {
                                 ui.label(egui::RichText::new(h).strong());
                             }
                             ui.end_row();
-                            if view.month.is_empty() {
-                                ui.label("—");
-                                for _ in 0..8 {
+                            let upcoming: Vec<&crate::schedule::DaySchedule> = view
+                                .month
+                                .iter()
+                                .filter(|d| d.date >= hari_ini)
+                                .collect();
+                            if upcoming.is_empty() {
+                                for _ in 0..7 {
                                     ui.label("—");
                                 }
                                 ui.end_row();
                             } else {
-                                let mut sorted_month: Vec<&crate::schedule::DaySchedule> = view.month.iter().collect();
-                                sorted_month.sort_by_key(|d| if d.date >= hari_ini { 0 } else { 1 });
-                                for d in sorted_month {
+                                for d in upcoming {
                                     let ini = d.date == hari_ini;
                                     let ddmmyyyy = chrono::NaiveDate::parse_from_str(&d.date, "%Y-%m-%d")
                                         .map(|nd| nd.format("%d-%m-%Y").to_string())
@@ -1428,11 +1986,39 @@ impl eframe::App for MiqatApp {
                                     ui.label(sel(&d.ashar));
                                     ui.label(sel(&d.maghrib));
                                     ui.label(sel(&d.isya));
+                                    let custom_txt: String = {
+                                        let mut items = Vec::new();
+                                        let wd = chrono::NaiveDate::parse_from_str(&d.date, "%Y-%m-%d")
+                                            .ok()
+                                            .map(|nd| {
+                                                use chrono::Datelike;
+                                                nd.weekday().num_days_from_monday() as u8
+                                            });
+                                        for ev in &self.cfg.custom_events {
+                                            if !ev.enabled {
+                                                continue;
+                                            }
+                                            let date_ok = match (&ev.start_date, &ev.end_date) {
+                                                (Some(s), Some(e)) => &d.date >= s && &d.date <= e,
+                                                (Some(s), None) => &d.date == s,
+                                                (None, Some(e)) => &d.date <= e,
+                                                (None, None) => true,
+                                            };
+                                            let wd_ok = ev.weekdays.is_empty()
+                                                || wd.map(|w| ev.weekdays.contains(&w)).unwrap_or(false);
+                                            if date_ok && wd_ok {
+                                                items.push(format!("{} - {}", ev.time, ev.title));
+                                            }
+                                        }
+                                        if items.is_empty() { "—".to_string() } else { items.join(", ") }
+                                    };
+                                    ui.label(sel(&custom_txt));
                                     ui.end_row();
                                 }
                             }
                         });
                 });
+            });
 
             ui.separator();
             ui.horizontal(|ui| {
