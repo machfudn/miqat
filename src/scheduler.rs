@@ -310,6 +310,7 @@ pub fn run(shared: &Shared, fetch_tx: Sender<FetchCmd>) {
                     &path,
                     cfg.volume,
                     cfg.offset_secs(),
+                    cfg.force_host_audio,
                     PlayingInfo {
                         label: ev.title.clone(),
                         kind: None,
@@ -384,6 +385,7 @@ pub fn run(shared: &Shared, fetch_tx: Sender<FetchCmd>) {
                         &path,
                         cfg.volume,
                         cfg.offset_secs(),
+                        cfg.force_host_audio,
                         PlayingInfo {
                             label: format!("Pengingat {}", kind.label()),
                             kind: Some(kind),
@@ -447,7 +449,7 @@ pub fn run(shared: &Shared, fetch_tx: Sender<FetchCmd>) {
                         kind: Some(kind),
                         is_auto: true,
                     };
-                    match player.play_with_info(&path, cfg.volume, cfg.offset_secs(), info.clone()) {
+                    match player.play_with_info(&path, cfg.volume, cfg.offset_secs(), cfg.force_host_audio, info.clone()) {
                         Ok(()) => shared.clear_error(ErrKind::Audio),
                         Err(e) => {
                             if cfg.notify_on_error {
@@ -470,7 +472,7 @@ pub fn run(shared: &Shared, fetch_tx: Sender<FetchCmd>) {
                                         kind.label()
                                     ),
                                 );
-                                match player.play_with_info(&def, cfg.volume, cfg.offset_secs(), info) {
+                                match player.play_with_info(&def, cfg.volume, cfg.offset_secs(), cfg.force_host_audio, info) {
                                     Ok(()) => shared.clear_error(ErrKind::Audio),
                                     Err(e2) => shared.report(
                                         ErrKind::Audio,

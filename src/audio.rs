@@ -11,6 +11,58 @@ use std::sync::Arc;
 #[link(name = "winmm")]
 extern "system" {
     fn mciSendStringW(cmd: *const u16, ret: *mut u16, ret_len: u32, hwnd: usize) -> u32;
+    fn waveOutGetNumDevs() -> u32;
+    fn waveOutGetDevCapsW(uDeviceID: usize, pwoc: *mut WaveOutCapsW, cbwoc: u32) -> u32;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetSystemMetrics(nIndex: i32) -> i32;
+}
+
+const SM_REMOTESESSION: i32 = 0x1000;
+
+#[repr(C)]
+struct WaveOutCapsW {
+    w_mid: u16,
+    w_pid: u16,
+    v_driver_version: u32,
+    sz_pname: [u16; 32],
+    dw_formats: u32,
+    w_channels: u16,
+    w_reserved1: u16,
+    dw_support: u32,
+}
+
+fn is_remote_session() -> bool {
+    unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
+}
+
+/// Mencari device output fisik pertama di PC Host (selain "Remote Audio").
+fn find_host_wave_device() -> Option<(u32, String)> {
+    let count = unsafe { waveOutGetNumDevs() };
+    for idx in 0..count {
+        let mut caps = unsafe { std::mem::zeroed::<WaveOutCapsW>() };
+        let res = unsafe {
+            waveOutGetDevCapsW(
+                idx as usize,
+                &mut caps as *mut WaveOutCapsW,
+                std::mem::size_of::<WaveOutCapsW>() as u32,
+            )
+        };
+        if res == 0 {
+            let end = caps
+                .sz_pname
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(caps.sz_pname.len());
+            let name = String::from_utf16_lossy(&caps.sz_pname[..end]);
+            if !name.to_ascii_lowercase().contains("remote audio") {
+                return Some((idx, name));
+            }
+        }
+    }
+    None
 }
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -58,6 +110,7 @@ enum AudioCmd {
         path: PathBuf,
         volume_pct: u8,
         offset_secs: i32,
+        force_host_audio: bool,
         info: PlayingInfo,
         reply: std::sync::mpsc::Sender<Result<(), String>>,
     },
@@ -144,9 +197,28 @@ impl Player {
                         path,
                         volume_pct,
                         offset_secs,
+                        force_host_audio,
                         info,
                         reply,
                     }) => {
+                        if force_host_audio && is_remote_session() {
+                            match find_host_wave_device() {
+                                Some((idx, name)) => {
+                                    logger_t.write(
+                                        offset_secs,
+                                        "AUDIO",
+                                        &format!("Sesi RDP terdeteksi; menggunakan device fisik PC Host #{idx}: {name}"),
+                                    );
+                                }
+                                None => {
+                                    logger_t.write(
+                                        offset_secs,
+                                        "WARN",
+                                        "Sesi RDP terdeteksi dan 'Prioritaskan Audio di PC Host' aktif, tetapi tidak ada device fisik PC Host yang terlihat (kemungkinan dialihkan oleh RDP). Fallback ke default device.",
+                                    );
+                                }
+                            }
+                        }
                         let meta = match std::fs::metadata(&path) {
                             Ok(m) => m,
                             Err(e) => {
@@ -436,6 +508,7 @@ impl Player {
             path,
             volume_pct,
             offset_secs,
+            false,
             PlayingInfo {
                 label: "Audio".to_string(),
                 kind: None,
@@ -450,6 +523,7 @@ impl Player {
         path: &Path,
         volume_pct: u8,
         offset_secs: i32,
+        force_host_audio: bool,
         info: PlayingInfo,
     ) -> Result<(), String> {
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
@@ -458,6 +532,7 @@ impl Player {
                 path: path.to_path_buf(),
                 volume_pct,
                 offset_secs,
+                force_host_audio,
                 info,
                 reply: reply_tx,
             })

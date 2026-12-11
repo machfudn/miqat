@@ -458,7 +458,7 @@ impl MiqatApp {
             kind: Some(kind),
             is_auto: false,
         };
-        match self.shared.player.play_with_info(&path, cfg.volume, off, info) {
+        match self.shared.player.play_with_info(&path, cfg.volume, off, cfg.force_host_audio, info) {
             Ok(()) => {
                 self.shared.clear_error(ErrKind::Audio);
                 self.browse_status = format!("Tes bunyi {} berhasil", kind.label());
@@ -1367,7 +1367,39 @@ impl eframe::App for MiqatApp {
                         ui.label(format!("Volume: {}", self.cfg.volume));
                         ui.add(egui::Slider::new(&mut self.cfg.volume, 0..=100).text(""));
                     });
-                    ui.checkbox(&mut self.cfg.force_host_audio, "Prioritaskan Audio di PC Host (saat Remote)");
+                    let mut host_audio_on = self.cfg.force_host_audio;
+                    if ui
+                        .checkbox(
+                            &mut host_audio_on,
+                            "Prioritaskan Audio di PC Host (saat Remote)",
+                        )
+                        .changed()
+                    {
+                        match apply_rdp_host_audio_policy(host_audio_on) {
+                            Ok(()) => {
+                                self.cfg.force_host_audio = host_audio_on;
+                                self.shared.logger.write(
+                                    self.cfg.offset_secs(),
+                                    "RDP",
+                                    &format!(
+                                        "Kebijakan audio RDP PC Host diubah ke {} (berlaku pada koneksi RDP berikutnya)",
+                                        if host_audio_on { "ON" } else { "OFF" }
+                                    ),
+                                );
+                                self.browse_status =
+                                    "Pengaturan audio PC Host disimpan (berlaku pada koneksi RDP berikutnya)."
+                                        .to_string();
+                            }
+                            Err(e) => {
+                                self.shared.logger.write(
+                                    self.cfg.offset_secs(),
+                                    "WARN",
+                                    &format!("Gagal mengubah kebijakan audio RDP PC Host: {e}"),
+                                );
+                                self.browse_status = format!("Gagal mengubah pengaturan PC Host: {e}");
+                            }
+                        }
+                    }
 
                     // Autostart langsung berlaku.
                     match autostart_state {
@@ -2066,5 +2098,53 @@ mod test {
         assert!(r.is_err(), "berkas >20MB harus ditolak: {r:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+fn apply_rdp_host_audio_policy(enable: bool) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: usize,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> usize;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    let val = if enable { "1" } else { "0" };
+    let params = format!(
+        "add \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services\" /v fDisableAudio /t REG_DWORD /d {val} /f"
+    );
+    let verb = to_wide("runas");
+    let file = to_wide("reg.exe");
+    let args = to_wide(&params);
+
+    let res = unsafe {
+        ShellExecuteW(
+            0,
+            verb.as_ptr(),
+            file.as_ptr(),
+            args.as_ptr(),
+            std::ptr::null(),
+            0, // SW_HIDE
+        )
+    };
+    if res > 32 {
+        Ok(())
+    } else {
+        Err(format!("UAC dibatalkan atau gagal (kode {res})"))
     }
 }
