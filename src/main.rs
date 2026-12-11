@@ -151,7 +151,10 @@ pub fn autostart_args(exe: &Path, enable: bool) -> Vec<String> {
 const RUN_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
 pub fn set_autostart_task(exe: &Path, enable: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
     let mut cmd = std::process::Command::new("reg");
+    cmd.creation_flags(CREATE_NO_WINDOW);
     if enable {
         let val = format!("\"{}\" --tray", exe.display());
         cmd.args(["add", RUN_REG_KEY, "/v", TASK_NAME, "/t", "REG_SZ", "/d", &val, "/f"]);
@@ -171,7 +174,10 @@ pub fn set_autostart_task(exe: &Path, enable: bool) -> Result<(), String> {
 }
 
 pub fn autostart_task_exists() -> Option<bool> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
     let out = std::process::Command::new("reg")
+        .creation_flags(CREATE_NO_WINDOW)
         .args(["query", RUN_REG_KEY, "/v", TASK_NAME])
         .output()
         .ok()?;
