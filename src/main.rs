@@ -517,7 +517,7 @@ fn main() {
     // Jadwal bulan ini + depan di awal (bila kota terpilih).
     if !cfg.kota_id.trim().is_empty() || (cfg.kota_provider == "aladhan" && (cfg.lat != 0.0 || cfg.lng != 0.0)) {
         let now_local = chrono::Utc::now().with_timezone(&config::fixed_offset(&cfg.timezone));
-        let (y, m) = (now_local.year() as i32, now_local.month());
+        let (y, m) = (now_local.year(), now_local.month());
         let _ = fetch_tx.send(FetchCmd::EnsureMonth {
             cfg: cfg.clone(),
             y,

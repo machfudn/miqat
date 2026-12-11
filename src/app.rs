@@ -485,7 +485,6 @@ impl MiqatApp {
                 self.browse_status = e.clone();
                 let off = self.shared.lock().config.offset_secs();
                 self.shared.logger.write(off, "AUDIO", &e);
-                return;
             }
             Ok(ext) => {
                 let data_dir = self.shared.lock().exe_dir.join("data");
@@ -1880,7 +1879,7 @@ impl eframe::App for MiqatApp {
                                     .get("https://api.github.com/repos/machfudn/miqat/releases/latest")
                                     .header("User-Agent", "miqat-adzan")
                                     .call()
-                                    .and_then(|r| Ok(r.into_body().read_to_string()?))
+                                    .and_then(|r| r.into_body().read_to_string())
                                 {
                                     Ok(body) => {
                                         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
@@ -2088,7 +2087,7 @@ impl eframe::App for MiqatApp {
                     self.send_ensure(&cfg2, true);
                 }
                 let _ = default_audio_path(&data_dir);
-                ui.label(&self.browse_status.clone());
+                ui.label(self.browse_status.clone());
             });
             }
             });

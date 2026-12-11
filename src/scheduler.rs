@@ -144,7 +144,7 @@ pub fn run(shared: &Shared, fetch_tx: Sender<FetchCmd>) {
         let now_naive_cur = now_local.naive_local();
         if let Some(prev) = last_now_naive {
             let jump = now_naive_cur.signed_duration_since(prev).num_seconds();
-            if jump < -5 || jump > 120 {
+            if !(-5..=120).contains(&jump) {
                 let mut g = shared.lock();
                 g.fired.clear();
                 g.skipped.clear();
@@ -173,7 +173,7 @@ pub fn run(shared: &Shared, fetch_tx: Sender<FetchCmd>) {
                 g.fired.retain(|k| k.starts_with(&today_str));
                 g.skipped.retain(|k| k.starts_with(&today_str));
             }
-            let (y, m) = (today_date.year() as i32, today_date.month());
+            let (y, m) = (today_date.year(), today_date.month());
             shared.logger.write(
                 cfg.offset_secs(),
                 "INFO",
@@ -204,7 +204,7 @@ pub fn run(shared: &Shared, fetch_tx: Sender<FetchCmd>) {
                 .unwrap_or(true);
             if should_retry {
                 last_retry = Some(Instant::now());
-                let (y, m) = (today_date.year() as i32, today_date.month());
+                let (y, m) = (today_date.year(), today_date.month());
                 shared.logger.write(
                     cfg.offset_secs(),
                     "INFO",
@@ -240,7 +240,7 @@ pub fn run(shared: &Shared, fetch_tx: Sender<FetchCmd>) {
             let key = (today_date, now_local.hour());
             if last_hb != Some(key) {
                 last_hb = Some(key);
-                let (ny, nm) = next_month(today_date.year() as i32, today_date.month());
+                let (ny, nm) = next_month(today_date.year(), today_date.month());
                 {
                     let g = shared.lock();
                     let has_next = g

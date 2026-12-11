@@ -1072,17 +1072,9 @@ fn ensure_month(shared: &Shared, cfg: &crate::config::Config, y: i32, m: u32, fo
         g.exe_dir.join("data")
     };
     let city = City::from_cfg(cfg);
-    let city_key = if cfg.kota_provider == "sihat" || cfg.kota_provider == "zakiego" {
-        if cfg.kota_provider == "zakiego" && !cfg.slug.is_empty() {
-            cfg.kota_id.clone()
-        } else {
-            cfg.kota_id.clone()
-        }
-    } else {
-        cfg.kota_id.clone()
-    };
+    let city_key = cfg.kota_id.clone();
     let now_local = Utc::now().with_timezone(&crate::config::fixed_offset(&cfg.timezone));
-    let is_current = (now_local.year() as i32, now_local.month()) == (y, m);
+    let is_current = ({ now_local.year() }, now_local.month()) == (y, m);
     let today_str = now_local.format("%Y-%m-%d").to_string();
 
     let finish = |shared: &Shared, days: Vec<DaySchedule>, label_cache: Option<String>, pid: &str| {
