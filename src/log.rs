@@ -61,7 +61,13 @@ impl Logger {
         let offset = FixedOffset::east_opt(offset_secs)
             .unwrap_or_else(|| FixedOffset::east_opt(7 * 3600).unwrap());
         let now = Utc::now().with_timezone(&offset);
-        let line = format!("{} [{}] {}\n", now.format("%Y-%m-%d %H:%M:%S %z"), tag, msg);
+        let full_msg = if matches!(tag, "ERROR" | "AUDIO" | "PANIC") && !msg.contains("Backtrace:") {
+            let bt = std::backtrace::Backtrace::force_capture();
+            format!("{msg}\nBacktrace:\n{bt}")
+        } else {
+            msg.to_string()
+        };
+        let line = format!("{} [{}] {}\n", now.format("%Y-%m-%d %H:%M:%S %z"), tag, full_msg);
         let mut slot = match self.file.lock() {
             Ok(g) => g,
             Err(_) => return,
