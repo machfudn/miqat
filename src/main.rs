@@ -566,6 +566,7 @@ fn main() {
     let fetch_c = fetch_tx.clone();
     let exe_c = exe_path.clone();
     let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Wgpu,
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([760.0, 640.0])
             .with_min_inner_size([560.0, 480.0])
