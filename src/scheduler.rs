@@ -121,6 +121,17 @@ pub fn due_actions(
 
 pub fn run(shared: &Shared, fetch_tx: Sender<FetchCmd>) {
     let player = shared.player.clone();
+    {
+        let cfg = shared.lock().config.clone();
+        shared.logger.write(
+            cfg.offset_secs(),
+            "INFO",
+            &format!(
+                "Scheduler aktif (timezone={}, manual_mode={}, auto_fetch={})",
+                cfg.timezone, cfg.manual_mode, cfg.auto_fetch
+            ),
+        );
+    }
     let mut last_date: Option<NaiveDate> = None;
     let mut pending_since: Option<Instant> = None;
     let mut warned_for: Option<NaiveDate> = None;
@@ -240,6 +251,17 @@ pub fn run(shared: &Shared, fetch_tx: Sender<FetchCmd>) {
             let key = (today_date, now_local.hour());
             if last_hb != Some(key) {
                 last_hb = Some(key);
+                shared.logger.write(
+                    cfg.offset_secs(),
+                    "INFO",
+                    &format!(
+                        "Heartbeat scheduler: now={} tz={} today_str={} today_view={}",
+                        now_local.format("%Y-%m-%d %H:%M:%S"),
+                        cfg.timezone,
+                        today_str,
+                        today.as_ref().map(|t| t.date.as_str()).unwrap_or("<none>")
+                    ),
+                );
                 let (ny, nm) = next_month(today_date.year(), today_date.month());
                 {
                     let g = shared.lock();
