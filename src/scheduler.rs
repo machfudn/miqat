@@ -414,10 +414,11 @@ pub fn run(shared: &Shared, fetch_tx: Sender<FetchCmd>) {
                             is_auto: true,
                         },
                     ) {
+                        let bt = std::backtrace::Backtrace::force_capture();
                         shared.logger.write(
                             cfg.offset_secs(),
                             "ERROR",
-                            &format!("Gagal memutar pengingat {}: {e}", kind.label()),
+                            &format!("Gagal memutar pengingat {}: {e}\nBacktrace:\n{bt}", kind.label()),
                         );
                     }
                 } else if diff > 120 {
@@ -474,13 +475,14 @@ pub fn run(shared: &Shared, fetch_tx: Sender<FetchCmd>) {
                     match player.play_with_info(&path, cfg.volume, cfg.offset_secs(), cfg.force_host_audio, info.clone()) {
                         Ok(()) => shared.clear_error(ErrKind::Audio),
                         Err(e) => {
+                            let bt = std::backtrace::Backtrace::force_capture();
                             if cfg.notify_on_error {
                                 crate::send_notification("Error Audio Miqat", &e);
                             }
                             shared.logger.write(
                                 cfg.offset_secs(),
                                 "AUDIO",
-                                &format!("gagal bunyi {}: {e}", kind.label()),
+                                &format!("gagal bunyi {}: {e}\nBacktrace:\n{bt}", kind.label()),
                             );
                             if !is_fallback {
                                 // Coba sekali file bawaan.
