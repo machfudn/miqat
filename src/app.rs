@@ -1814,8 +1814,22 @@ impl eframe::App for MiqatApp {
                                     .save_file()
                                 {
                                     match self.cfg.save(&p) {
-                                        Ok(()) => self.browse_status = format!("Backup tersimpan ke {}", p.display()),
-                                        Err(e) => self.browse_status = format!("Backup gagal: {e}"),
+                                        Ok(()) => {
+                                            self.shared.logger.write(
+                                                self.cfg.offset_secs(),
+                                                "UI",
+                                                &format!("Backup pengaturan ke {}", p.display()),
+                                            );
+                                            self.browse_status = format!("Backup tersimpan ke {}", p.display());
+                                        }
+                                        Err(e) => {
+                                            self.shared.logger.write(
+                                                self.cfg.offset_secs(),
+                                                "ERROR",
+                                                &format!("Backup pengaturan gagal: {e}"),
+                                            );
+                                            self.browse_status = format!("Backup gagal: {e}");
+                                        }
                                     }
                                 }
                             }
@@ -1830,12 +1844,27 @@ impl eframe::App for MiqatApp {
                                             self.cfg = loaded;
                                             let _ = self.cfg.save(&data_dir.join("config.json"));
                                             self.shared.lock().config = self.cfg.clone();
+                                            self.shared.logger.write(
+                                                self.cfg.offset_secs(),
+                                                "UI",
+                                                &format!("Restore pengaturan dari {}", p.display()),
+                                            );
                                             self.browse_status = "Pengaturan berhasil di-restore".to_string();
                                         }
                                         crate::config::LoadStatus::Missing => {
+                                            self.shared.logger.write(
+                                                self.cfg.offset_secs(),
+                                                "WARN",
+                                                &format!("Restore gagal: file tidak ditemukan ({})", p.display()),
+                                            );
                                             self.browse_status = "File restore tidak ditemukan".to_string();
                                         }
                                         crate::config::LoadStatus::Corrupt(e) => {
+                                            self.shared.logger.write(
+                                                self.cfg.offset_secs(),
+                                                "ERROR",
+                                                &format!("Restore gagal: file rusak ({e})"),
+                                            );
                                             self.browse_status = format!("File restore rusak: {e}");
                                         }
                                     }

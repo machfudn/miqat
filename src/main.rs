@@ -349,6 +349,22 @@ fn main() {
         ),
     };
 
+    let panic_logger = logger.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "panic tanpa pesan".to_string()
+        };
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_else(|| "lokasi tidak diketahui".to_string());
+        panic_logger.write(7 * 3600, "PANIC", &format!("{msg} (di {loc})"));
+    }));
+
     let start_tray_arg = std::env::args().any(|a| a == "--tray");
 
     // Single instance.
