@@ -7,9 +7,15 @@ edition = "2021"
 name = "miqat-adzan"
 path = "src/main.rs"
 
+[[bin]]
+name = "miqat-diag"
+path = "src/bin/miqat_diag.rs"
+
 [dependencies]
 chrono = "0.4.45"
+crossterm = "0.28.1"
 eframe = { version = "0.38.0", features = ["wgpu"] }
+ratatui = "0.29.0"
 rfd = "0.18.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"

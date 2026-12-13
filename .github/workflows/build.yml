@@ -17,7 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 0
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -39,6 +39,10 @@ jobs:
           if (Test-Path pasang.bat) { Copy-Item pasang.bat dist\ }
           Compress-Archive -Path dist\* -DestinationPath miqat-adzan-windows-x64.zip -Force
 
+          New-Item -ItemType Directory -Force -Path dist-diag | Out-Null
+          Copy-Item target\release\miqat-diag.exe dist-diag\
+          Compress-Archive -Path dist-diag\* -DestinationPath miqat-diag-windows-x64.zip -Force
+
           if (Test-Path assets\audio) {
             Compress-Archive -Path assets\audio\* -DestinationPath audio-adzan.zip -Force
           }
@@ -49,6 +53,7 @@ jobs:
           name: miqat-adzan-windows-x64
           path: |
             miqat-adzan-windows-x64.zip
+            miqat-diag-windows-x64.zip
             audio-adzan.zip
 
       - name: Check Release Trigger
@@ -89,12 +94,71 @@ jobs:
           "should_release=$($shouldRelease.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "tag_name=$tagName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
+      - name: Generate Release Notes
+        if: steps.version_check.outputs.should_release == 'true'
+        shell: pwsh
+        run: |
+          $prevTag = git describe --tags --abbrev=0 HEAD~1 2>$null
+          if ($LASTEXITCODE -eq 0 -and $prevTag) {
+            $range = "$prevTag..HEAD"
+          } else {
+            $range = "HEAD"
+          }
+
+          $commits = git log $range --pretty=format:"%s (%h)" --no-merges
+          $feats = @()
+          $fixes = @()
+          $docs = @()
+          $others = @()
+
+          foreach ($c in $commits) {
+            if ([string]::IsNullOrWhiteSpace($c)) { continue }
+            if ($c -match '^feat(\([^)]+\))?!?:') {
+              $feats += "- $c"
+            } elseif ($c -match '^fix(\([^)]+\))?!?:') {
+              $fixes += "- $c"
+            } elseif ($c -match '^docs(\([^)]+\))?!?:') {
+              $docs += "- $c"
+            } else {
+              $others += "- $c"
+            }
+          }
+
+          $lines = @()
+          if ($feats.Count -gt 0) {
+            $lines += "## Features"
+            $lines += $feats
+            $lines += ""
+          }
+          if ($fixes.Count -gt 0) {
+            $lines += "## Fixes"
+            $lines += $fixes
+            $lines += ""
+          }
+          if ($docs.Count -gt 0) {
+            $lines += "## Documentation"
+            $lines += $docs
+            $lines += ""
+          }
+          if ($others.Count -gt 0) {
+            $lines += "## Other Changes"
+            $lines += $others
+            $lines += ""
+          }
+          if ($lines.Count -eq 0) {
+            $lines += "No changes recorded."
+          }
+
+          $lines | Out-File -FilePath release_notes.md -Encoding utf8
+
       - name: Create Release
         if: steps.version_check.outputs.should_release == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version_check.outputs.tag_name }}
+          body_path: release_notes.md
           files: |
             miqat-adzan-windows-x64.zip
+            miqat-diag-windows-x64.zip
             audio-adzan.zip
-          generate_release_notes: true
+          generate_release_notes: false
