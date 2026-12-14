@@ -36,12 +36,9 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target\release\miqat-adzan.exe dist\
+          Copy-Item target\release\miqat-diag.exe dist\
           if (Test-Path pasang.bat) { Copy-Item pasang.bat dist\ }
           Compress-Archive -Path dist\* -DestinationPath miqat-adzan-windows-x64.zip -Force
-
-          New-Item -ItemType Directory -Force -Path dist-diag | Out-Null
-          Copy-Item target\release\miqat-diag.exe dist-diag\
-          Compress-Archive -Path dist-diag\* -DestinationPath miqat-diag-windows-x64.zip -Force
 
           if (Test-Path assets\audio) {
             Compress-Archive -Path assets\audio\* -DestinationPath audio-adzan.zip -Force
@@ -53,7 +50,6 @@ jobs:
           name: miqat-adzan-windows-x64
           path: |
             miqat-adzan-windows-x64.zip
-            miqat-diag-windows-x64.zip
             audio-adzan.zip
 
       - name: Check Release Trigger
@@ -159,6 +155,5 @@ jobs:
           body_path: release_notes.md
           files: |
             miqat-adzan-windows-x64.zip
-            miqat-diag-windows-x64.zip
             audio-adzan.zip
           generate_release_notes: false
