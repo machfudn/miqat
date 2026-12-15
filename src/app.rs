@@ -1908,28 +1908,38 @@ impl eframe::App for MiqatApp {
                         });
                         ui.add_space(4.0);
                         brutalist_card(ui, self.cfg.dark_mode, |ui| {
+                            let log_path = data_dir.join("app.log");
                             ui.horizontal(|ui| {
-                                ui.label("Log Terbaru (data/app.log):");
+                                ui.label("Log Terbaru (data/app.log, 7 hari):");
+                                if ui.button("Salin Log").clicked() {
+                                    match std::fs::read_to_string(&log_path) {
+                                        Ok(content) if !content.trim().is_empty() => {
+                                            ui.ctx().copy_text(content);
+                                            self.browse_status =
+                                                "Seluruh log berhasil disalin".to_string();
+                                        }
+                                        _ => {
+                                            self.browse_status =
+                                                "Belum ada log untuk disalin".to_string();
+                                        }
+                                    }
+                                }
                                 if ui.button("Hapus Log").clicked() {
                                     self.shared.logger.clear();
                                     self.browse_status = "Log berhasil dihapus".to_string();
                                 }
                             });
-                            let log_path = data_dir.join("app.log");
-                            let log_tail = std::fs::read_to_string(&log_path)
-                                .map(|s| {
-                                    let lines: Vec<&str> = s.lines().collect();
-                                    let start = lines.len().saturating_sub(25);
-                                    lines[start..].join("\n")
-                                })
-                                .unwrap_or_else(|_| "(Belum ada log)".to_string());
+                            let log_content = std::fs::read_to_string(&log_path)
+                                .ok()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| "(Belum ada log)".to_string());
                             let log_h = (ui.available_height() - 70.0).max(240.0);
                             egui::ScrollArea::vertical()
                                 .id_salt("log_viewer")
                                 .max_height(log_h)
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
-                                    ui.monospace(log_tail);
+                                    ui.monospace(log_content);
                                 });
                         });
                     }
