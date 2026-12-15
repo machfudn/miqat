@@ -1,17 +1,19 @@
 // Logger append + rotasi ke app.log.1. Tanpa dependensi selain chrono.
 
-use chrono::{FixedOffset, Utc};
+use chrono::{DateTime, Duration, FixedOffset, NaiveDate, Utc};
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-pub const DEFAULT_LIMIT: u64 = 5_000_000;
+pub const DEFAULT_LIMIT: u64 = 50_000_000;
+pub const RETENTION_DAYS: i64 = 7;
 
 pub struct Logger {
     path: PathBuf,
     limit: u64,
     file: Mutex<Option<File>>,
+    last_prune_day: Mutex<Option<NaiveDate>>,
 }
 
 impl Logger {
@@ -20,11 +22,14 @@ impl Logger {
     }
 
     pub fn open_with_limit(path: &Path, limit: u64) -> std::io::Result<Self> {
+        let cutoff = Utc::now().fixed_offset() - Duration::days(RETENTION_DAYS);
+        prune_file(path, cutoff);
         let f = OpenOptions::new().create(true).append(true).open(path)?;
         Ok(Self {
             path: path.to_path_buf(),
             limit,
             file: Mutex::new(Some(f)),
+            last_prune_day: Mutex::new(Some(Utc::now().date_naive())),
         })
     }
 
@@ -33,6 +38,7 @@ impl Logger {
             path: PathBuf::new(),
             limit: DEFAULT_LIMIT,
             file: Mutex::new(None),
+            last_prune_day: Mutex::new(None),
         }
     }
 
@@ -75,6 +81,27 @@ impl Logger {
         if slot.is_none() {
             return;
         }
+        let today = now.date_naive();
+        let should_prune = self
+            .last_prune_day
+            .lock()
+            .map(|mut d| {
+                if *d != Some(today) {
+                    *d = Some(today);
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if should_prune {
+            *slot = None;
+            let cutoff = now - Duration::days(RETENTION_DAYS);
+            prune_file(&self.path, cutoff);
+            if let Ok(f) = OpenOptions::new().create(true).append(true).open(&self.path) {
+                *slot = Some(f);
+            }
+        }
         let over = std::fs::metadata(&self.path)
             .map(|m| m.len() > self.limit)
             .unwrap_or(false);
@@ -108,6 +135,40 @@ impl Logger {
             *slot = Some(f);
         }
     }
+}
+
+fn prune_file(path: &Path, cutoff: DateTime<FixedOffset>) {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return;
+    };
+    if content.is_empty() {
+        return;
+    }
+    let pruned = prune_old_entries(&content, cutoff);
+    if pruned.len() != content.len() {
+        let _ = std::fs::write(path, pruned);
+    }
+}
+
+fn prune_old_entries(content: &str, cutoff: DateTime<FixedOffset>) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut keep_current = true;
+    for line in content.lines() {
+        if let Some(ts) = parse_log_timestamp(line) {
+            keep_current = ts >= cutoff;
+        }
+        if keep_current {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn parse_log_timestamp(line: &str) -> Option<DateTime<FixedOffset>> {
+    // Format: "YYYY-MM-DD HH:MM:SS +0700 [TAG] ..."
+    let prefix = line.get(..25)?;
+    DateTime::parse_from_str(prefix, "%Y-%m-%d %H:%M:%S %z").ok()
 }
 
 #[cfg(test)]
@@ -150,5 +211,24 @@ mod test {
             && first[26..].starts_with("[INFO] ");
         assert!(re_ok, "format baris salah: {first:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hapus_otomatis_log_lebih_dari_seminggu() {
+        let now = DateTime::parse_from_str("2026-12-15 08:00:00 +0700", "%Y-%m-%d %H:%M:%S %z").unwrap();
+        let cutoff = now - Duration::days(RETENTION_DAYS);
+        let sample = "\
+2026-12-01 08:00:00 +0700 [INFO] lama sekali\n\
+2026-12-07 08:00:00 +0700 [ERROR] error lama\n\
+Backtrace:\n\
+   0: frame_lama\n\
+2026-12-08 08:00:00 +0700 [INFO] tepat 7 hari\n\
+2026-12-15 07:59:00 +0700 [INFO] baru\n";
+        let pruned = prune_old_entries(sample, cutoff);
+        assert!(!pruned.contains("lama sekali"));
+        assert!(!pruned.contains("error lama"));
+        assert!(!pruned.contains("frame_lama"));
+        assert!(pruned.contains("tepat 7 hari"));
+        assert!(pruned.contains("baru"));
     }
 }
