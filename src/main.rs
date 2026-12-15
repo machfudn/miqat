@@ -187,11 +187,20 @@ pub fn autostart_task_exists() -> Option<bool> {
 pub fn send_notification(title: &str, body: &str) {
     let t = title.replace('\'', "''");
     let b = body.replace('\'', "''");
+    let exe_esc = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\'', "''"))
+        .unwrap_or_default();
     std::thread::spawn(move || {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let icon_expr = if exe_esc.is_empty() {
+            "[System.Drawing.SystemIcons]::Information".to_string()
+        } else {
+            format!("try {{ [System.Drawing.Icon]::ExtractAssociatedIcon('{exe_esc}') }} catch {{ [System.Drawing.SystemIcons]::Information }}")
+        };
         let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; $n = New-Object System.Windows.Forms.NotifyIcon; $n.Icon = [System.Drawing.SystemIcons]::Information; $n.Visible = $true; $n.ShowBalloonTip(5000, '{t}', '{b}', [System.Windows.Forms.ToolTipIcon]::Info); Start-Sleep -Seconds 6; $n.Dispose()"
+            "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $n = New-Object System.Windows.Forms.NotifyIcon; $n.Icon = ({icon_expr}); $n.Visible = $true; $n.ShowBalloonTip(5000, '{t}', '{b}', [System.Windows.Forms.ToolTipIcon]::Info); Start-Sleep -Seconds 6; $n.Dispose()"
         );
         let _ = std::process::Command::new("powershell")
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
@@ -227,42 +236,15 @@ fn single_instance_handle() -> Option<*mut std::ffi::c_void> {
 
 // ---------- tray ----------
 
-fn tray_icon_rgba() -> Vec<u8> {
-    // Card hitam membulat + bulan sabit & bintang putih (32x32 RGBA).
-    let mut px = vec![0u8; 32 * 32 * 4];
-    for y in 0..32i32 {
-        for x in 0..32i32 {
-            // Rounded square card (margin 1px, radius 6px).
-            let in_card = if !(1..=30).contains(&x) || !(1..=30).contains(&y) {
-                false
-            } else {
-                let cx = x.clamp(7, 24);
-                let cy = y.clamp(7, 24);
-                (x - cx).pow(2) + (y - cy).pow(2) <= 6 * 6
-            };
-            if !in_card {
-                continue;
-            }
-            let in_moon = (x - 14).pow(2) + (y - 16).pow(2) <= 9 * 9
-                && (x - 18).pow(2) + (y - 13).pow(2) > 7 * 7;
-            let dx = (x - 22).abs();
-            let dy = (y - 11).abs();
-            let in_star = (dx <= 3 && dy == 0) || (dy <= 3 && dx == 0) || (dx <= 1 && dy <= 1);
-            let i = ((y * 32 + x) * 4) as usize;
-            if in_moon || in_star {
-                px[i] = 255;
-                px[i + 1] = 255;
-                px[i + 2] = 255;
-                px[i + 3] = 255;
-            } else {
-                px[i] = 18;
-                px[i + 1] = 18;
-                px[i + 2] = 20;
-                px[i + 3] = 255;
-            }
-        }
-    }
-    px
+fn app_icon_rgba() -> (Vec<u8>, u32, u32) {
+    let bytes = include_bytes!("../assets/icon.png");
+    let mut decoder = png::Decoder::new(&bytes[..]);
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+    let mut reader = decoder.read_info().expect("icon.png header invalid");
+    let mut buf = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).expect("icon.png frame invalid");
+    buf.truncate(info.buffer_size());
+    (buf, info.width, info.height)
 }
 
 pub fn build_tray() -> Result<(TrayIcon, tray_icon::menu::CheckMenuItem), String> {
@@ -301,7 +283,8 @@ pub fn build_tray() -> Result<(TrayIcon, tray_icon::menu::CheckMenuItem), String
         menu.append(item)
             .map_err(|e| format!("menu tray gagal: {e}"))?;
     }
-    let icon = Icon::from_rgba(tray_icon_rgba(), 32, 32)
+    let (rgba, width, height) = app_icon_rgba();
+    let icon = Icon::from_rgba(rgba, width, height)
         .map_err(|e| format!("ikon tray gagal: {e}"))?;
     let tray = TrayIconBuilder::new()
         .with_id("miqat-tray")
@@ -565,6 +548,7 @@ fn main() {
     let shared_c = shared.clone();
     let fetch_c = fetch_tx.clone();
     let exe_c = exe_path.clone();
+    let (icon_rgba, icon_w, icon_h) = app_icon_rgba();
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: eframe::egui::ViewportBuilder::default()
@@ -572,9 +556,9 @@ fn main() {
             .with_min_inner_size([560.0, 480.0])
             .with_visible(!start_hidden)
             .with_icon(std::sync::Arc::new(eframe::egui::IconData {
-                rgba: tray_icon_rgba(),
-                width: 32,
-                height: 32,
+                rgba: icon_rgba,
+                width: icon_w,
+                height: icon_h,
             }))
             .with_title("Miqat Adzan"),
         ..Default::default()
