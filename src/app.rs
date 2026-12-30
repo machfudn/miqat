@@ -339,6 +339,9 @@ pub struct MiqatApp {
     custom_expanded: Option<usize>,
     custom_delete_confirm: Option<usize>,
     seek_preview: Option<f32>,
+    health_ctx: Option<crate::audio::AudioContext>,
+    health_sleep_secs: Option<u32>,
+    health_last_poll: Option<std::time::Instant>,
 }
 
 impl MiqatApp {
@@ -388,6 +391,9 @@ impl MiqatApp {
             custom_expanded: None,
             custom_delete_confirm: None,
             seek_preview: None,
+            health_ctx: None,
+            health_sleep_secs: None,
+            health_last_poll: None,
         }
     }
 
@@ -458,7 +464,12 @@ impl MiqatApp {
             kind: Some(kind),
             is_auto: false,
         };
-        match self.shared.player.play_with_info(&path, cfg.volume, off, cfg.force_host_audio, info) {
+        let opts = crate::audio::PlayOptions {
+            force_host_audio: cfg.force_host_audio,
+            auto_unmute_min: cfg.auto_unmute_master.then_some(cfg.min_master_volume),
+        };
+        let vol = cfg.effective_volume(Some(kind));
+        match self.shared.player.play_with_info(&path, vol, off, opts, info) {
             Ok(()) => {
                 self.shared.clear_error(ErrKind::Audio);
                 self.browse_status = format!("Tes bunyi {} berhasil", kind.label());
@@ -1362,10 +1373,92 @@ impl eframe::App for MiqatApp {
                     if self.active_menu == MenuSection::AudioPengingat {
                     ui.heading("Audio & Pengingat");
                     ui.separator();
+
+                    // Refresh status health ringan tiap 5 detik saat tab ini aktif.
+                    let should_refresh_health = self
+                        .health_last_poll
+                        .map(|t| t.elapsed() >= std::time::Duration::from_secs(5))
+                        .unwrap_or(true);
+                    if should_refresh_health {
+                        self.health_ctx = Some(crate::audio::probe_audio_context());
+                        self.health_sleep_secs = crate::audio::query_sleep_timeout_secs();
+                        self.health_last_poll = Some(std::time::Instant::now());
+                    }
+
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.strong("Status Audio & Sistem");
+                            if ui.small_button("Periksa Ulang").clicked() {
+                                self.health_ctx = Some(crate::audio::probe_audio_context());
+                                self.health_sleep_secs = crate::audio::query_sleep_timeout_secs();
+                                self.health_last_poll = Some(std::time::Instant::now());
+                            }
+                        });
+                        if let Some(ctx) = &self.health_ctx {
+                            let sesi_text = if ctx.remote_session {
+                                "RDP (suara berisiko dialihkan)"
+                            } else {
+                                "Console (Lokal)"
+                            };
+                            let dev_text = ctx
+                                .default_device
+                                .as_deref()
+                                .unwrap_or("<tidak ada>");
+                            let master_text = match (ctx.master_volume_pct, ctx.master_muted) {
+                                (Some(v), Some(m)) => {
+                                    format!("{v}% ({})", if m { "MUTED" } else { "unmuted" })
+                                }
+                                _ => "tidak terbaca".to_string(),
+                            };
+                            let sleep_text = match self.health_sleep_secs {
+                                Some(0) => "Never (Aman)".to_string(),
+                                Some(s) => format!("{} menit (berisiko PC tidur)", s / 60),
+                                None => "tidak terbaca".to_string(),
+                            };
+                            ui.label(format!("Sesi: {sesi_text}"));
+                            ui.label(format!("Output Default: {dev_text}"));
+                            ui.label(format!("Master Volume Windows: {master_text}"));
+                            ui.label(format!("Sleep AC: {sleep_text}"));
+                            let warns = crate::audio::collect_silent_risk_warnings(ctx, self.cfg.volume);
+                            for w in warns {
+                                ui.colored_label(egui::Color32::from_rgb(235, 165, 50), format!("⚠ {w}"));
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+
                     ui.horizontal(|ui| {
-                        ui.label(format!("Volume: {}", self.cfg.volume));
+                        ui.label(format!("Volume Global: {}", self.cfg.volume));
                         ui.add(egui::Slider::new(&mut self.cfg.volume, 0..=100).text(""));
                     });
+                    ui.checkbox(
+                        &mut self.cfg.auto_unmute_master,
+                        "Auto-unmute & atur minimum Master Volume saat adzan (kembali semula setelah selesai)",
+                    );
+                    if self.cfg.auto_unmute_master {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("Minimum Master Volume: {}%", self.cfg.min_master_volume));
+                            ui.add(egui::Slider::new(&mut self.cfg.min_master_volume, 10..=100).text(""));
+                        });
+                    }
+                    if ui
+                        .checkbox(
+                            &mut self.cfg.prevent_sleep,
+                            "Cegah PC Sleep saat Miqat aktif",
+                        )
+                        .changed()
+                    {
+                        let ok = crate::audio::apply_prevent_sleep(self.cfg.prevent_sleep);
+                        self.shared.logger.write(
+                            self.cfg.offset_secs(),
+                            if ok { "INFO" } else { "WARN" },
+                            &format!(
+                                "Cegah PC Sleep diubah ke {}: {}",
+                                if self.cfg.prevent_sleep { "ON" } else { "OFF" },
+                                if ok { "ok" } else { "gagal" }
+                            ),
+                        );
+                    }
                     let mut host_audio_on = self.cfg.force_host_audio;
                     if ui
                         .checkbox(
@@ -1462,6 +1555,36 @@ impl eframe::App for MiqatApp {
                                     ui.add(egui::TextEdit::singleline(entry).desired_width(60.0));
                                 });
                             }
+                        }
+
+                        ui.add_space(4.0);
+                        ui.label("Aktif/Nonaktif & Volume per Waktu Sholat:");
+                        for kind in PrayerKind::ALL {
+                            ui.horizontal(|ui| {
+                                let mut enabled = self.cfg.is_prayer_enabled(kind);
+                                if ui.checkbox(&mut enabled, format!("{:8}", kind.label())).changed() {
+                                    self.cfg.prayer_enabled.insert(kind.key().to_string(), enabled);
+                                }
+                                let custom_vol = self.cfg.prayer_volumes.get(kind.key()).copied();
+                                let mut vol_val = custom_vol.unwrap_or(self.cfg.volume);
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut vol_val)
+                                            .range(0..=100)
+                                            .suffix("%"),
+                                    )
+                                    .changed()
+                                {
+                                    self.cfg.prayer_volumes.insert(kind.key().to_string(), vol_val);
+                                }
+                                if custom_vol.is_some() {
+                                    if ui.small_button("Reset Global").clicked() {
+                                        self.cfg.prayer_volumes.remove(kind.key());
+                                    }
+                                } else {
+                                    ui.weak("(global)");
+                                }
+                            });
                         }
 
                         ui.add_space(4.0);
