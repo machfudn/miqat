@@ -558,6 +558,7 @@ impl Player {
 
         std::thread::spawn(move || {
             let mut active_alias: Option<String> = None;
+            let mut active_child: Option<std::process::Child> = None;
             let mut active_path = String::new();
             let mut active_offset: i32 = 7 * 3600;
             let mut active_start = std::time::Instant::now();
@@ -587,15 +588,25 @@ impl Player {
             };
 
             let stop_current = |alias_opt: &mut Option<String>,
+                                child_opt: &mut Option<std::process::Child>,
                                 saved_opt: &mut Option<SavedMasterState>,
                                 logger_ref: &Logger,
                                 info_ref: &std::sync::Mutex<Option<PlayingInfo>>,
                                 playing_ref: &std::sync::atomic::AtomicBool,
                                 paused_ref: &std::sync::atomic::AtomicBool,
                                 offset_secs: i32| {
+                let mut stopped_any = false;
                 if let Some(alias) = alias_opt.take() {
                     let _ = mci(&format!("stop {alias}"));
                     let _ = mci(&format!("close {alias}"));
+                    stopped_any = true;
+                }
+                if let Some(mut child) = child_opt.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    stopped_any = true;
+                }
+                if stopped_any {
                     if let Ok(mut g) = info_ref.lock() {
                         if let Some(info) = g.take() {
                             logger_ref.write(
@@ -614,7 +625,7 @@ impl Player {
             };
 
             loop {
-                let cmd_res = if active_alias.is_some() {
+                let cmd_res = if active_alias.is_some() || active_child.is_some() {
                     rx.recv_timeout(std::time::Duration::from_millis(300))
                 } else {
                     rx.recv().map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected)
@@ -671,6 +682,7 @@ impl Player {
 
                         stop_current(
                             &mut active_alias,
+                            &mut active_child,
                             &mut saved_master,
                             &logger_t,
                             &info_t,
@@ -738,7 +750,7 @@ impl Player {
                             let ps_path = path_disp.replace('\'', "''");
                             let vol_f = (volume_pct as f32 / 100.0).clamp(0.0, 1.0);
                             let script = format!(
-                                "Add-Type -AssemblyName PresentationCore; $p = New-Object System.Windows.Media.MediaPlayer; $p.Volume = {vol_f}; $p.Open([Uri]::new('{ps_path}')); $p.Play(); Start-Sleep -Seconds 1; while ($p.Position -lt $p.NaturalDuration.TimeSpan) {{ Start-Sleep -Milliseconds 500 }}; $p.Close()"
+                                "Add-Type -AssemblyName PresentationCore; $p = New-Object System.Windows.Media.MediaPlayer; $p.Volume = {vol_f}; $p.Open([Uri]::new('{ps_path}')); $p.Play(); $w = 0; while (-not $p.NaturalDuration.HasTimeSpan -and $w -lt 10) {{ Start-Sleep -Milliseconds 200; $w++ }}; if ($p.NaturalDuration.HasTimeSpan) {{ while ($p.Position -lt $p.NaturalDuration.TimeSpan) {{ Start-Sleep -Milliseconds 500 }} }}; $p.Close()"
                             );
                             use std::os::windows::process::CommandExt;
                             const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -747,21 +759,38 @@ impl Player {
                                 .creation_flags(CREATE_NO_WINDOW)
                                 .spawn()
                             {
-                                Ok(_) => {
+                                Ok(child) => {
+                                    active_child = Some(child);
+                                    active_path = path_disp.clone();
+                                    active_offset = offset_secs;
+                                    active_start = std::time::Instant::now();
+                                    if let Ok(mut g) = info_t.lock() {
+                                        *g = Some(info.clone());
+                                    }
+                                    playing_t.store(true, Ordering::SeqCst);
+                                    paused_t.store(false, Ordering::SeqCst);
                                     logger_t.write(
                                         offset_secs,
                                         "AUDIO",
                                         &format!(
-                                            "mulai bunyi {} ({}) (fallback MediaPlayer) {path_disp}",
+                                            "mulai bunyi {} ({}) (fallback MediaPlayer) {path_disp} volume {volume_pct} force_host={} {}",
                                             info.label,
-                                            info.mode_str()
+                                            info.mode_str(),
+                                            if force_host_audio { "ON" } else { "OFF" },
+                                            audio_ctx.summary()
                                         ),
                                     );
+                                    for warn in collect_silent_risk_warnings(&audio_ctx, volume_pct) {
+                                        logger_t.write(offset_secs, "WARN", &warn);
+                                    }
                                     Ok(())
                                 }
-                                Err(e) => Err(format!(
-                                    "MCI {code} & fallback MediaPlayer gagal (cek Service Audiosrv / perangkat audio): {e}"
-                                )),
+                                Err(e) => {
+                                    restore_master(&mut saved_master, &logger_t, offset_secs);
+                                    Err(format!(
+                                        "MCI {code} & fallback MediaPlayer gagal (cek Service Audiosrv / perangkat audio): {e}"
+                                    ))
+                                }
                             };
                             let _ = reply.send(res);
                             continue;
@@ -860,6 +889,7 @@ impl Player {
                     Ok(AudioCmd::Stop { offset_secs }) => {
                         stop_current(
                             &mut active_alias,
+                            &mut active_child,
                             &mut saved_master,
                             &logger_t,
                             &info_t,
@@ -880,6 +910,34 @@ impl Player {
                         }
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        let child_done = match active_child.as_mut() {
+                            Some(child) => match child.try_wait() {
+                                Ok(Some(_)) | Err(_) => true,
+                                Ok(None) => false,
+                            },
+                            None => false,
+                        };
+                        if child_done {
+                            active_child = None;
+                            restore_master(&mut saved_master, &logger_t, active_offset);
+                            playing_t.store(false, Ordering::SeqCst);
+                            paused_t.store(false, Ordering::SeqCst);
+                            pos_t.store(0, Ordering::SeqCst);
+                            dur_t.store(0, Ordering::SeqCst);
+                            if let Some(info) = info_t.lock().ok().and_then(|mut g| g.take()) {
+                                logger_t.write(
+                                    active_offset,
+                                    "AUDIO",
+                                    &format!(
+                                        "selesai {} ({}) (fallback MediaPlayer) {} setelah {} detik",
+                                        info.label,
+                                        info.mode_str(),
+                                        active_path,
+                                        active_start.elapsed().as_secs()
+                                    ),
+                                );
+                            }
+                        }
                         if let Some(alias) = active_alias.as_deref() {
                             let (pcode, ptext) = mci(&format!("status {alias} position"));
                             if pcode == 0 {
