@@ -1,6 +1,9 @@
 // Scheduler thread: tick 1 detik, due_actions murni, tembak adzan.
 
-use crate::audio::{default_audio_path, resolve_audio, PlayingInfo};
+use crate::audio::{
+    apply_prevent_sleep, collect_silent_risk_warnings, default_audio_path, probe_audio_context,
+    resolve_audio, PlayOptions, PlayingInfo,
+};
 use crate::config::{fixed_offset, PrayerKind};
 use crate::schedule::{next_month, DaySchedule, FetchCmd};
 use crate::{ErrKind, Shared};
@@ -139,6 +142,7 @@ pub fn run(shared: &Shared, fetch_tx: Sender<FetchCmd>) {
     let mut last_now_naive: Option<NaiveDateTime> = None;
     let mut last_retry: Option<Instant> = None;
     let mut fallback_warned_for: Option<NaiveDate> = None;
+    let mut last_prevent_sleep: Option<bool> = None;
 
     loop {
         std::thread::sleep(Duration::from_secs(1));
@@ -147,6 +151,19 @@ pub fn run(shared: &Shared, fetch_tx: Sender<FetchCmd>) {
             let g = shared.lock();
             (g.config.clone(), g.view.today.clone(), g.ctx.clone())
         };
+        if last_prevent_sleep != Some(cfg.prevent_sleep) {
+            last_prevent_sleep = Some(cfg.prevent_sleep);
+            let ok = apply_prevent_sleep(cfg.prevent_sleep);
+            shared.logger.write(
+                cfg.offset_secs(),
+                if ok { "INFO" } else { "WARN" },
+                &format!(
+                    "Cegah PC Sleep {}: {}",
+                    if cfg.prevent_sleep { "ON" } else { "OFF" },
+                    if ok { "diterapkan" } else { "gagal" }
+                ),
+            );
+        }
         if let Some(ctx) = &ctx {
             ctx.request_repaint();
         }
@@ -328,11 +345,15 @@ pub fn run(shared: &Shared, fetch_tx: Sender<FetchCmd>) {
                 if cfg.notify_adzan {
                     crate::send_notification("Jadwal Khusus", &format!("{} ({})", ev.title, ev.time));
                 }
+                let opts = PlayOptions {
+                    force_host_audio: cfg.force_host_audio,
+                    auto_unmute_min: cfg.auto_unmute_master.then_some(cfg.min_master_volume),
+                };
                 if let Err(e) = player.play_with_info(
                     &path,
                     cfg.volume,
                     cfg.offset_secs(),
-                    cfg.force_host_audio,
+                    opts,
                     PlayingInfo {
                         label: ev.title.clone(),
                         kind: None,
@@ -377,6 +398,9 @@ pub fn run(shared: &Shared, fetch_tx: Sender<FetchCmd>) {
         // Pengingat sebelum adzan (pre-adzan).
         if cfg.pre_adzan_minutes > 0 {
             for kind in PrayerKind::ALL {
+                if !cfg.is_prayer_enabled(kind) {
+                    continue;
+                }
                 let Some(t) = parse_hhmm(today.time(kind)) else { continue };
                 let pre_t = apply_offset(t, -(cfg.pre_adzan_minutes as i32));
                 let key = format!("{}:{}:pre", today.date, kind.key());
@@ -392,6 +416,11 @@ pub fn run(shared: &Shared, fetch_tx: Sender<FetchCmd>) {
                     } else {
                         std::path::PathBuf::from(&cfg.pre_adzan_audio)
                     };
+                    let vol = cfg.effective_volume(Some(kind));
+                    let opts = PlayOptions {
+                        force_host_audio: cfg.force_host_audio,
+                        auto_unmute_min: cfg.auto_unmute_master.then_some(cfg.min_master_volume),
+                    };
                     shared.logger.write(
                         cfg.offset_secs(),
                         "PENGINGAT-OTOMATIS",
@@ -405,9 +434,9 @@ pub fn run(shared: &Shared, fetch_tx: Sender<FetchCmd>) {
                     }
                     if let Err(e) = player.play_with_info(
                         &path,
-                        cfg.volume,
+                        vol,
                         cfg.offset_secs(),
-                        cfg.force_host_audio,
+                        opts,
                         PlayingInfo {
                             label: format!("Pengingat {}", kind.label()),
                             kind: Some(kind),
@@ -448,15 +477,33 @@ pub fn run(shared: &Shared, fetch_tx: Sender<FetchCmd>) {
                 Due::Fire => {
                     // Kunci fired dulu: kegagalan tidak diulang tiap detik.
                     shared.lock().fired.insert(key);
+                    if !cfg.is_prayer_enabled(kind) {
+                        shared.logger.write(
+                            cfg.offset_secs(),
+                            "SKIP",
+                            &format!(
+                                "{} {} dinonaktifkan oleh pengguna, tidak dibunyikan",
+                                kind.label(),
+                                target_hhmm
+                            ),
+                        );
+                        continue;
+                    }
                     let (path, is_fallback) = resolve_audio(&data_dir, &cfg, kind);
+                    let vol = cfg.effective_volume(Some(kind));
+                    let opts = PlayOptions {
+                        force_host_audio: cfg.force_host_audio,
+                        auto_unmute_min: cfg.auto_unmute_master.then_some(cfg.min_master_volume),
+                    };
                     shared.logger.write(
                         cfg.offset_secs(),
                         "ADZAN-OTOMATIS",
                         &format!(
-                            "Otomatis memutar adzan {} target {} nyata {} file {}{}",
+                            "Otomatis memutar adzan {} target {} nyata {} vol {}% file {}{}",
                             kind.label(),
                             target_hhmm,
                             now_local.format("%H:%M:%S"),
+                            vol,
                             path.display(),
                             if is_fallback { " (bawaan)" } else { "" }
                         ),
@@ -472,8 +519,19 @@ pub fn run(shared: &Shared, fetch_tx: Sender<FetchCmd>) {
                         kind: Some(kind),
                         is_auto: true,
                     };
-                    match player.play_with_info(&path, cfg.volume, cfg.offset_secs(), cfg.force_host_audio, info.clone()) {
-                        Ok(()) => shared.clear_error(ErrKind::Audio),
+                    match player.play_with_info(&path, vol, cfg.offset_secs(), opts, info.clone()) {
+                        Ok(()) => {
+                            shared.clear_error(ErrKind::Audio);
+                            if cfg.notify_on_error {
+                                let warns = collect_silent_risk_warnings(&probe_audio_context(), vol);
+                                if let Some(first) = warns.first() {
+                                    crate::send_notification(
+                                        "Peringatan Audio Miqat",
+                                        &format!("Adzan {} berisiko tidak terdengar: {first}", kind.label()),
+                                    );
+                                }
+                            }
+                        }
                         Err(e) => {
                             let bt = std::backtrace::Backtrace::force_capture();
                             if cfg.notify_on_error {
@@ -496,7 +554,7 @@ pub fn run(shared: &Shared, fetch_tx: Sender<FetchCmd>) {
                                         kind.label()
                                     ),
                                 );
-                                match player.play_with_info(&def, cfg.volume, cfg.offset_secs(), cfg.force_host_audio, info) {
+                                match player.play_with_info(&def, vol, cfg.offset_secs(), opts, info) {
                                     Ok(()) => shared.clear_error(ErrKind::Audio),
                                     Err(e2) => shared.report(
                                         ErrKind::Audio,
