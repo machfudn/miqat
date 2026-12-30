@@ -20,7 +20,311 @@ extern "system" {
     fn GetSystemMetrics(nIndex: i32) -> i32;
 }
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn SetThreadExecutionState(es_flags: u32) -> u32;
+}
+
+const ES_CONTINUOUS: u32 = 0x8000_0000;
+const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+
+/// Mengatur pencegahan PC Sleep selama Miqat aktif.
+pub fn apply_prevent_sleep(enabled: bool) -> bool {
+    let flags = if enabled {
+        ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+    } else {
+        ES_CONTINUOUS
+    };
+    unsafe { SetThreadExecutionState(flags) != 0 }
+}
+
+/// Membaca nilai AC standby/sleep timeout (detik) dari output `powercfg`.
+pub fn parse_powercfg_ac_index(output: &str) -> Option<u32> {
+    for line in output.lines() {
+        if line.contains("Current AC Power Setting Index:") {
+            let val = line.split(':').nth(1)?.trim();
+            if let Some(hex) = val.strip_prefix("0x").or_else(|| val.strip_prefix("0X")) {
+                return u32::from_str_radix(hex, 16).ok();
+            }
+            return val.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+/// Mengecek timeout Sleep AC PC Windows (0 = Never).
+pub fn query_sleep_timeout_secs() -> Option<u32> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new("powercfg")
+        .args(["/query", "SCHEME_CURRENT", "SUB_SLEEP", "STANDBYIDLE"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_powercfg_ac_index(&text)
+}
+
+#[link(name = "ole32")]
+extern "system" {
+    fn CoInitializeEx(pv_reserved: *mut std::ffi::c_void, dw_co_init: u32) -> i32;
+    fn CoUninitialize();
+    fn CoCreateInstance(
+        rclsid: *const Guid,
+        p_unk_outer: *mut std::ffi::c_void,
+        dw_cls_context: u32,
+        riid: *const Guid,
+        ppv: *mut *mut std::ffi::c_void,
+    ) -> i32;
+}
+
 const SM_REMOTESESSION: i32 = 0x1000;
+const WAVE_MAPPER: usize = u32::MAX as usize;
+const COINIT_MULTITHREADED: u32 = 0x0;
+const CLSCTX_ALL: u32 = 0x17;
+const E_RENDER: i32 = 0;
+const E_CONSOLE: i32 = 0;
+const S_OK: i32 = 0;
+const S_FALSE: i32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+const CLSID_MM_DEVICE_ENUMERATOR: Guid = Guid {
+    data1: 0xBCDE0395,
+    data2: 0xE52F,
+    data3: 0x467C,
+    data4: [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E],
+};
+
+const IID_IMM_DEVICE_ENUMERATOR: Guid = Guid {
+    data1: 0xA95664D2,
+    data2: 0x9614,
+    data3: 0x4F35,
+    data4: [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6],
+};
+
+const IID_IAUDIO_ENDPOINT_VOLUME: Guid = Guid {
+    data1: 0x5CDF2C82,
+    data2: 0x841E,
+    data3: 0x4546,
+    data4: [0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A],
+};
+
+#[repr(C)]
+struct ComObj {
+    vtbl: *const *const std::ffi::c_void,
+}
+
+unsafe fn com_release(obj: *mut ComObj) {
+    if !obj.is_null() {
+        let release: unsafe extern "system" fn(*mut ComObj) -> u32 =
+            std::mem::transmute(*(*obj).vtbl.add(2));
+        let _ = release(obj);
+    }
+}
+
+/// Membaca master volume (0..=100) dan status mute dari default render endpoint via CoreAudio COM.
+fn probe_master_volume_and_mute() -> (Option<u8>, Option<bool>, Option<u32>) {
+    unsafe {
+        let hr_init = CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED);
+        let should_uninit = hr_init == S_OK || hr_init == S_FALSE;
+        let rpc_changed = hr_init == (0x80010106u32 as i32);
+        if hr_init < 0 && !rpc_changed {
+            return (None, None, Some(hr_init as u32));
+        }
+
+        let result = (|| -> Result<(u8, bool), i32> {
+            let mut enum_raw: *mut std::ffi::c_void = std::ptr::null_mut();
+            let hr = CoCreateInstance(
+                &CLSID_MM_DEVICE_ENUMERATOR,
+                std::ptr::null_mut(),
+                CLSCTX_ALL,
+                &IID_IMM_DEVICE_ENUMERATOR,
+                &mut enum_raw,
+            );
+            if hr < 0 || enum_raw.is_null() {
+                return Err(hr);
+            }
+            let enumerator = enum_raw as *mut ComObj;
+
+            let get_default: unsafe extern "system" fn(
+                *mut ComObj,
+                i32,
+                i32,
+                *mut *mut ComObj,
+            ) -> i32 = std::mem::transmute(*(*enumerator).vtbl.add(4));
+            let mut device: *mut ComObj = std::ptr::null_mut();
+            let hr = get_default(enumerator, E_RENDER, E_CONSOLE, &mut device);
+            com_release(enumerator);
+            if hr < 0 || device.is_null() {
+                return Err(hr);
+            }
+
+            let activate: unsafe extern "system" fn(
+                *mut ComObj,
+                *const Guid,
+                u32,
+                *mut std::ffi::c_void,
+                *mut *mut std::ffi::c_void,
+            ) -> i32 = std::mem::transmute(*(*device).vtbl.add(3));
+            let mut vol_raw: *mut std::ffi::c_void = std::ptr::null_mut();
+            let hr = activate(
+                device,
+                &IID_IAUDIO_ENDPOINT_VOLUME,
+                CLSCTX_ALL,
+                std::ptr::null_mut(),
+                &mut vol_raw,
+            );
+            com_release(device);
+            if hr < 0 || vol_raw.is_null() {
+                return Err(hr);
+            }
+            let ep_vol = vol_raw as *mut ComObj;
+
+            let get_scalar: unsafe extern "system" fn(*mut ComObj, *mut f32) -> i32 =
+                std::mem::transmute(*(*ep_vol).vtbl.add(9));
+            let mut scalar: f32 = 0.0;
+            let hr_vol = get_scalar(ep_vol, &mut scalar);
+
+            let get_mute: unsafe extern "system" fn(*mut ComObj, *mut i32) -> i32 =
+                std::mem::transmute(*(*ep_vol).vtbl.add(15));
+            let mut muted_raw: i32 = 0;
+            let hr_mute = get_mute(ep_vol, &mut muted_raw);
+
+            com_release(ep_vol);
+
+            if hr_vol < 0 {
+                return Err(hr_vol);
+            }
+            if hr_mute < 0 {
+                return Err(hr_mute);
+            }
+            let pct = (scalar.clamp(0.0, 1.0) * 100.0).round() as u8;
+            Ok((pct, muted_raw != 0))
+        })();
+
+        if should_uninit {
+            CoUninitialize();
+        }
+
+        match result {
+            Ok((pct, muted)) => (Some(pct), Some(muted), None),
+            Err(hr) => (None, None, Some(hr as u32)),
+        }
+    }
+}
+
+/// Mengatur master volume (0..=100) dan status mute pada default render endpoint via CoreAudio COM.
+fn set_master_volume_and_mute(volume_pct: u8, muted: bool) -> Result<(), u32> {
+    unsafe {
+        let hr_init = CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED);
+        let should_uninit = hr_init == S_OK || hr_init == S_FALSE;
+        let rpc_changed = hr_init == (0x80010106u32 as i32);
+        if hr_init < 0 && !rpc_changed {
+            return Err(hr_init as u32);
+        }
+
+        let result = (|| -> Result<(), i32> {
+            let mut enum_raw: *mut std::ffi::c_void = std::ptr::null_mut();
+            let hr = CoCreateInstance(
+                &CLSID_MM_DEVICE_ENUMERATOR,
+                std::ptr::null_mut(),
+                CLSCTX_ALL,
+                &IID_IMM_DEVICE_ENUMERATOR,
+                &mut enum_raw,
+            );
+            if hr < 0 || enum_raw.is_null() {
+                return Err(hr);
+            }
+            let enumerator = enum_raw as *mut ComObj;
+
+            let get_default: unsafe extern "system" fn(
+                *mut ComObj,
+                i32,
+                i32,
+                *mut *mut ComObj,
+            ) -> i32 = std::mem::transmute(*(*enumerator).vtbl.add(4));
+            let mut device: *mut ComObj = std::ptr::null_mut();
+            let hr = get_default(enumerator, E_RENDER, E_CONSOLE, &mut device);
+            com_release(enumerator);
+            if hr < 0 || device.is_null() {
+                return Err(hr);
+            }
+
+            let activate: unsafe extern "system" fn(
+                *mut ComObj,
+                *const Guid,
+                u32,
+                *mut std::ffi::c_void,
+                *mut *mut std::ffi::c_void,
+            ) -> i32 = std::mem::transmute(*(*device).vtbl.add(3));
+            let mut vol_raw: *mut std::ffi::c_void = std::ptr::null_mut();
+            let hr = activate(
+                device,
+                &IID_IAUDIO_ENDPOINT_VOLUME,
+                CLSCTX_ALL,
+                std::ptr::null_mut(),
+                &mut vol_raw,
+            );
+            com_release(device);
+            if hr < 0 || vol_raw.is_null() {
+                return Err(hr);
+            }
+            let ep_vol = vol_raw as *mut ComObj;
+
+            let set_scalar: unsafe extern "system" fn(*mut ComObj, f32, *const Guid) -> i32 =
+                std::mem::transmute(*(*ep_vol).vtbl.add(7));
+            let scalar = (volume_pct.min(100) as f32) / 100.0;
+            let hr_vol = set_scalar(ep_vol, scalar, std::ptr::null());
+
+            let set_mute: unsafe extern "system" fn(*mut ComObj, i32, *const Guid) -> i32 =
+                std::mem::transmute(*(*ep_vol).vtbl.add(14));
+            let hr_mute = set_mute(ep_vol, if muted { 1 } else { 0 }, std::ptr::null());
+
+            com_release(ep_vol);
+
+            if hr_vol < 0 {
+                return Err(hr_vol);
+            }
+            if hr_mute < 0 {
+                return Err(hr_mute);
+            }
+            Ok(())
+        })();
+
+        if should_uninit {
+            CoUninitialize();
+        }
+        result.map_err(|hr| hr as u32)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SavedMasterState {
+    volume_pct: u8,
+    muted: bool,
+}
+
+fn needs_auto_unmute(ctx: &AudioContext, min_vol: u8) -> Option<(u8, u8)> {
+    let cur_vol = ctx.master_volume_pct?;
+    let cur_muted = ctx.master_muted?;
+    let min_clamped = min_vol.min(100);
+    if cur_muted || cur_vol < min_clamped {
+        Some((cur_vol, cur_vol.max(min_clamped)))
+    } else {
+        None
+    }
+}
 
 #[repr(C)]
 struct WaveOutCapsW {
@@ -38,31 +342,123 @@ fn is_remote_session() -> bool {
     unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
 }
 
-/// Mencari device output fisik pertama di PC Host (selain "Remote Audio").
-fn find_host_wave_device() -> Option<(u32, String)> {
+fn wave_device_name(device_id: usize) -> Option<String> {
+    let mut caps = unsafe { std::mem::zeroed::<WaveOutCapsW>() };
+    let res = unsafe {
+        waveOutGetDevCapsW(
+            device_id,
+            &mut caps as *mut WaveOutCapsW,
+            std::mem::size_of::<WaveOutCapsW>() as u32,
+        )
+    };
+    if res != 0 {
+        return None;
+    }
+    let end = caps
+        .sz_pname
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(caps.sz_pname.len());
+    Some(String::from_utf16_lossy(&caps.sz_pname[..end]))
+}
+
+fn list_wave_devices() -> Vec<String> {
     let count = unsafe { waveOutGetNumDevs() };
+    let mut out = Vec::new();
     for idx in 0..count {
-        let mut caps = unsafe { std::mem::zeroed::<WaveOutCapsW>() };
-        let res = unsafe {
-            waveOutGetDevCapsW(
-                idx as usize,
-                &mut caps as *mut WaveOutCapsW,
-                std::mem::size_of::<WaveOutCapsW>() as u32,
-            )
-        };
-        if res == 0 {
-            let end = caps
-                .sz_pname
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(caps.sz_pname.len());
-            let name = String::from_utf16_lossy(&caps.sz_pname[..end]);
-            if !name.to_ascii_lowercase().contains("remote audio") {
-                return Some((idx, name));
-            }
+        if let Some(name) = wave_device_name(idx as usize) {
+            out.push(name);
         }
     }
-    None
+    out
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AudioContext {
+    pub remote_session: bool,
+    pub default_device: Option<String>,
+    pub devices: Vec<String>,
+    pub master_volume_pct: Option<u8>,
+    pub master_muted: Option<bool>,
+    pub com_error: Option<u32>,
+}
+
+pub fn probe_audio_context() -> AudioContext {
+    AudioContext::probe()
+}
+
+impl AudioContext {
+    pub fn probe() -> Self {
+        let remote_session = is_remote_session();
+        let default_device = wave_device_name(WAVE_MAPPER);
+        let devices = list_wave_devices();
+        let (master_volume_pct, master_muted, com_error) = probe_master_volume_and_mute();
+        Self {
+            remote_session,
+            default_device,
+            devices,
+            master_volume_pct,
+            master_muted,
+            com_error,
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        let sesi = if self.remote_session { "RDP" } else { "Console" };
+        let default = self.default_device.as_deref().unwrap_or("<tidak ada>");
+        let devices = if self.devices.is_empty() {
+            "<kosong>".to_string()
+        } else {
+            self.devices.join(", ")
+        };
+        let master = match (self.master_volume_pct, self.master_muted) {
+            (Some(v), Some(m)) => format!("{v}% ({})", if m { "MUTED" } else { "unmuted" }),
+            _ => match self.com_error {
+                Some(hr) => format!("n/a (hr=0x{hr:08X})"),
+                None => "n/a".to_string(),
+            },
+        };
+        format!("sesi={sesi} default=\"{default}\" devices=[{devices}] master={master}")
+    }
+
+    fn first_host_device(&self) -> Option<(usize, &str)> {
+        self.devices
+            .iter()
+            .enumerate()
+            .find(|(_, name)| !name.to_ascii_lowercase().contains("remote audio"))
+            .map(|(i, s)| (i, s.as_str()))
+    }
+}
+
+pub fn collect_silent_risk_warnings(ctx: &AudioContext, app_volume_pct: u8) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if ctx.remote_session {
+        warnings.push(
+            "Sesi RDP aktif saat audio diputar; suara kemungkinan dialihkan ke Remote Audio kecuali kebijakan OS (fDisableAudio=1) atau tscon /dest:console aktif".to_string(),
+        );
+    }
+    if ctx.devices.is_empty() {
+        warnings.push("Tidak ada perangkat output waveOut yang terdeteksi di Windows".to_string());
+    } else if ctx
+        .default_device
+        .as_deref()
+        .map(|d| d.to_ascii_lowercase().contains("remote audio"))
+        .unwrap_or(false)
+    {
+        warnings.push(
+            "Default output device Windows adalah 'Remote Audio', sehingga speaker fisik PC Host tidak menerima suara".to_string(),
+        );
+    }
+    if ctx.master_muted == Some(true) {
+        warnings.push("Master volume Windows sedang MUTE".to_string());
+    }
+    if ctx.master_volume_pct == Some(0) {
+        warnings.push("Master volume Windows bernilai 0%".to_string());
+    }
+    if app_volume_pct == 0 {
+        warnings.push("Volume aplikasi Miqat bernilai 0%".to_string());
+    }
+    warnings
 }
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -105,12 +501,18 @@ impl PlayingInfo {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PlayOptions {
+    pub force_host_audio: bool,
+    pub auto_unmute_min: Option<u8>,
+}
+
 enum AudioCmd {
     Play {
         path: PathBuf,
         volume_pct: u8,
         offset_secs: i32,
-        force_host_audio: bool,
+        opts: PlayOptions,
         info: PlayingInfo,
         reply: std::sync::mpsc::Sender<Result<(), String>>,
     },
@@ -159,8 +561,33 @@ impl Player {
             let mut active_path = String::new();
             let mut active_offset: i32 = 7 * 3600;
             let mut active_start = std::time::Instant::now();
+            let mut saved_master: Option<SavedMasterState> = None;
+
+            let restore_master = |saved_opt: &mut Option<SavedMasterState>,
+                                  logger_ref: &Logger,
+                                  offset_secs: i32| {
+                if let Some(saved) = saved_opt.take() {
+                    match set_master_volume_and_mute(saved.volume_pct, saved.muted) {
+                        Ok(()) => logger_ref.write(
+                            offset_secs,
+                            "AUDIO",
+                            &format!(
+                                "Pulihkan master volume Windows ke {}% ({})",
+                                saved.volume_pct,
+                                if saved.muted { "MUTED" } else { "unmuted" }
+                            ),
+                        ),
+                        Err(hr) => logger_ref.write(
+                            offset_secs,
+                            "WARN",
+                            &format!("Gagal memulihkan master volume Windows (hr=0x{hr:08X})"),
+                        ),
+                    }
+                }
+            };
 
             let stop_current = |alias_opt: &mut Option<String>,
+                                saved_opt: &mut Option<SavedMasterState>,
                                 logger_ref: &Logger,
                                 info_ref: &std::sync::Mutex<Option<PlayingInfo>>,
                                 playing_ref: &std::sync::atomic::AtomicBool,
@@ -179,6 +606,7 @@ impl Player {
                         }
                     }
                 }
+                restore_master(saved_opt, logger_ref, offset_secs);
                 playing_ref.store(false, Ordering::SeqCst);
                 paused_ref.store(false, Ordering::SeqCst);
                 pos_t.store(0, Ordering::SeqCst);
@@ -197,24 +625,28 @@ impl Player {
                         path,
                         volume_pct,
                         offset_secs,
-                        force_host_audio,
+                        opts,
                         info,
                         reply,
                     }) => {
-                        if force_host_audio && is_remote_session() {
-                            match find_host_wave_device() {
+                        let force_host_audio = opts.force_host_audio;
+                        let mut audio_ctx = AudioContext::probe();
+                        if force_host_audio && audio_ctx.remote_session {
+                            match audio_ctx.first_host_device() {
                                 Some((idx, name)) => {
                                     logger_t.write(
                                         offset_secs,
-                                        "AUDIO",
-                                        &format!("Sesi RDP terdeteksi; menggunakan device fisik PC Host #{idx}: {name}"),
+                                        "WARN",
+                                        &format!(
+                                            "Sesi RDP terdeteksi dan 'Prioritaskan Audio di PC Host' aktif: device fisik #{idx} '{name}' terlihat, tetapi MCI tetap memutar ke default audio endpoint Windows (routing fisik ditentukan kebijakan OS fDisableAudio=1 atau tscon /dest:console)"
+                                        ),
                                     );
                                 }
                                 None => {
                                     logger_t.write(
                                         offset_secs,
                                         "WARN",
-                                        "Sesi RDP terdeteksi dan 'Prioritaskan Audio di PC Host' aktif, tetapi tidak ada device fisik PC Host yang terlihat (kemungkinan dialihkan oleh RDP). Fallback ke default device.",
+                                        "Sesi RDP terdeteksi dan 'Prioritaskan Audio di PC Host' aktif, tetapi tidak ada device fisik PC Host yang terlihat (kemungkinan dialihkan oleh RDP). MCI tetap memakai default device Windows.",
                                     );
                                 }
                             }
@@ -239,12 +671,45 @@ impl Player {
 
                         stop_current(
                             &mut active_alias,
+                            &mut saved_master,
                             &logger_t,
                             &info_t,
                             &playing_t,
                             &paused_t,
                             offset_secs,
                         );
+
+                        if let Some(min_vol) = opts.auto_unmute_min {
+                            audio_ctx = AudioContext::probe();
+                            if let Some((cur_vol, target_vol)) = needs_auto_unmute(&audio_ctx, min_vol) {
+                                let cur_muted = audio_ctx.master_muted.unwrap_or(false);
+                                match set_master_volume_and_mute(target_vol, false) {
+                                    Ok(()) => {
+                                        saved_master = Some(SavedMasterState {
+                                            volume_pct: cur_vol,
+                                            muted: cur_muted,
+                                        });
+                                        audio_ctx.master_volume_pct = Some(target_vol);
+                                        audio_ctx.master_muted = Some(false);
+                                        logger_t.write(
+                                            offset_secs,
+                                            "AUDIO",
+                                            &format!(
+                                                "Auto-unmute aktif: master Windows {cur_vol}% ({}) -> {target_vol}% (unmuted)",
+                                                if cur_muted { "MUTED" } else { "unmuted" }
+                                            ),
+                                        );
+                                    }
+                                    Err(hr) => {
+                                        logger_t.write(
+                                            offset_secs,
+                                            "WARN",
+                                            &format!("Auto-unmute gagal mengatur master volume Windows (hr=0x{hr:08X})"),
+                                        );
+                                    }
+                                }
+                            }
+                        }
 
                         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
                         let alias = format!("mq{n}");
@@ -327,6 +792,7 @@ impl Player {
                         let (pcode, _) = mci(&play_cmd);
                         if pcode != 0 {
                             let _ = mci(&format!("close {alias}"));
+                            restore_master(&mut saved_master, &logger_t, offset_secs);
                             let _ = reply.send(Err(format!(
                                 "MCI {pcode} pada perintah '{play_cmd}' untuk {path_disp}"
                             )));
@@ -343,16 +809,22 @@ impl Player {
                         playing_t.store(true, Ordering::SeqCst);
                         paused_t.store(false, Ordering::SeqCst);
 
+                        let dur_secs = total_ms / 1000;
                         logger_t.write(
                             offset_secs,
                             "AUDIO",
                             &format!(
-                                "mulai bunyi {} ({}) {} volume {volume_pct}",
+                                "mulai bunyi {} ({}) {} volume {volume_pct} durasi={dur_secs}s force_host={} {}",
                                 info.label,
                                 info.mode_str(),
-                                path_disp
+                                path_disp,
+                                if force_host_audio { "ON" } else { "OFF" },
+                                audio_ctx.summary()
                             ),
                         );
+                        for warn in collect_silent_risk_warnings(&audio_ctx, volume_pct) {
+                            logger_t.write(offset_secs, "WARN", &warn);
+                        }
                         let _ = reply.send(Ok(()));
                     }
                     Ok(AudioCmd::Pause { offset_secs }) => {
@@ -388,6 +860,7 @@ impl Player {
                     Ok(AudioCmd::Stop { offset_secs }) => {
                         stop_current(
                             &mut active_alias,
+                            &mut saved_master,
                             &logger_t,
                             &info_t,
                             &playing_t,
@@ -418,6 +891,7 @@ impl Player {
                             if code != 0 || text.contains("stopped") {
                                 let _ = mci(&format!("close {alias}"));
                                 active_alias = None;
+                                restore_master(&mut saved_master, &logger_t, active_offset);
                                 playing_t.store(false, Ordering::SeqCst);
                                 paused_t.store(false, Ordering::SeqCst);
                                 pos_t.store(0, Ordering::SeqCst);
@@ -508,7 +982,7 @@ impl Player {
             path,
             volume_pct,
             offset_secs,
-            false,
+            PlayOptions::default(),
             PlayingInfo {
                 label: "Audio".to_string(),
                 kind: None,
@@ -523,7 +997,7 @@ impl Player {
         path: &Path,
         volume_pct: u8,
         offset_secs: i32,
-        force_host_audio: bool,
+        opts: PlayOptions,
         info: PlayingInfo,
     ) -> Result<(), String> {
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
@@ -532,7 +1006,7 @@ impl Player {
                 path: path.to_path_buf(),
                 volume_pct,
                 offset_secs,
-                force_host_audio,
+                opts,
                 info,
                 reply: reply_tx,
             })
@@ -573,5 +1047,94 @@ pub fn default_audio_path(data_dir: &Path) -> PathBuf {
         mp3
     } else {
         audio_dir.join("default.wav")
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn peringatan_bisu_console_normal_kosong() {
+        let ctx = AudioContext {
+            remote_session: false,
+            default_device: Some("Speakers (Realtek)".to_string()),
+            devices: vec!["Speakers (Realtek)".to_string()],
+            master_volume_pct: Some(80),
+            master_muted: Some(false),
+            com_error: None,
+        };
+        assert!(collect_silent_risk_warnings(&ctx, 100).is_empty());
+    }
+
+    #[test]
+    fn peringatan_bisu_mendeteksi_semua_kondisi_berisiko() {
+        let ctx = AudioContext {
+            remote_session: true,
+            default_device: Some("Remote Audio".to_string()),
+            devices: vec!["Remote Audio".to_string()],
+            master_volume_pct: Some(0),
+            master_muted: Some(true),
+            com_error: None,
+        };
+        let warns = collect_silent_risk_warnings(&ctx, 0);
+        assert!(warns.iter().any(|w| w.contains("RDP")), "{warns:?}");
+        assert!(warns.iter().any(|w| w.contains("Remote Audio")), "{warns:?}");
+        assert!(warns.iter().any(|w| w.contains("MUTE")), "{warns:?}");
+        assert!(warns.iter().any(|w| w.contains("Master volume Windows bernilai 0%")), "{warns:?}");
+        assert!(warns.iter().any(|w| w.contains("Volume aplikasi Miqat bernilai 0%")), "{warns:?}");
+    }
+
+    #[test]
+    fn peringatan_bisu_mendeteksi_device_kosong() {
+        let ctx = AudioContext {
+            remote_session: false,
+            default_device: None,
+            devices: vec![],
+            master_volume_pct: Some(50),
+            master_muted: Some(false),
+            com_error: None,
+        };
+        let warns = collect_silent_risk_warnings(&ctx, 50);
+        assert!(warns.iter().any(|w| w.contains("Tidak ada perangkat output")), "{warns:?}");
+    }
+
+    #[test]
+    fn needs_auto_unmute_logika() {
+        let ok_ctx = AudioContext {
+            master_volume_pct: Some(75),
+            master_muted: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(needs_auto_unmute(&ok_ctx, 60), None);
+
+        let muted_ctx = AudioContext {
+            master_volume_pct: Some(80),
+            master_muted: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(needs_auto_unmute(&muted_ctx, 60), Some((80, 80)));
+
+        let low_ctx = AudioContext {
+            master_volume_pct: Some(25),
+            master_muted: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(needs_auto_unmute(&low_ctx, 60), Some((25, 60)));
+    }
+
+    #[test]
+    fn parse_powercfg_ac_index_hex() {
+        let sample = "\
+  Power Setting GUID: 29f6c1db-86da-48c5-9fdb-f2b67b1f44da  (Sleep after)
+    Current AC Power Setting Index: 0x00000708
+    Current DC Power Setting Index: 0x00000384
+";
+        assert_eq!(parse_powercfg_ac_index(sample), Some(1800));
+        assert_eq!(
+            parse_powercfg_ac_index("    Current AC Power Setting Index: 0x00000000\n"),
+            Some(0)
+        );
+        assert_eq!(parse_powercfg_ac_index("tanpa data"), None);
     }
 }
