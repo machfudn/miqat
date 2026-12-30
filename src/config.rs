@@ -159,6 +159,16 @@ pub struct Config {
     pub dark_mode: bool,
     #[serde(default)]
     pub force_host_audio: bool,
+    #[serde(default)]
+    pub auto_unmute_master: bool,
+    #[serde(default = "d_min_master_vol")]
+    pub min_master_volume: u8,
+    #[serde(default)]
+    pub prevent_sleep: bool,
+    #[serde(default)]
+    pub prayer_enabled: HashMap<String, bool>,
+    #[serde(default)]
+    pub prayer_volumes: HashMap<String, u8>,
 }
 
 fn d_provider() -> String {
@@ -169,6 +179,9 @@ fn d_zona() -> String {
 }
 fn d_volume() -> u8 {
     80
+}
+fn d_min_master_vol() -> u8 {
+    60
 }
 
 impl Default for Config {
@@ -199,6 +212,11 @@ impl Default for Config {
             auto_fetch: true,
             dark_mode: true,
             force_host_audio: false,
+            auto_unmute_master: false,
+            min_master_volume: d_min_master_vol(),
+            prevent_sleep: false,
+            prayer_enabled: HashMap::new(),
+            prayer_volumes: HashMap::new(),
         }
     }
 }
@@ -215,8 +233,28 @@ impl Config {
             self.timezone = d_zona();
         }
         self.volume = self.volume.min(100);
+        self.min_master_volume = self.min_master_volume.min(100);
+        for v in self.prayer_volumes.values_mut() {
+            *v = (*v).min(100);
+        }
         if self.kota_provider.trim().is_empty() {
             self.kota_provider = d_provider();
+        }
+    }
+
+    pub fn is_prayer_enabled(&self, kind: PrayerKind) -> bool {
+        self.prayer_enabled.get(kind.key()).copied().unwrap_or(true)
+    }
+
+    pub fn effective_volume(&self, kind: Option<PrayerKind>) -> u8 {
+        match kind {
+            Some(k) => self
+                .prayer_volumes
+                .get(k.key())
+                .copied()
+                .unwrap_or(self.volume)
+                .min(100),
+            None => self.volume.min(100),
         }
     }
 
@@ -283,5 +321,26 @@ mod test {
         assert_eq!(tz_offset_secs("Asia/Makassar"), 28800);
         assert_eq!(tz_offset_secs("Asia/Jayapura"), 32400);
         assert_eq!(tz_offset_secs("ngaco"), 25200);
+    }
+
+    #[test]
+    fn config_baru_default_dan_volume_per_sholat() {
+        let legacy = r#"{"kota_provider":"myquran","volume":75}"#;
+        let mut c: Config = serde_json::from_str(legacy).unwrap();
+        c.normalize();
+        assert!(!c.auto_unmute_master);
+        assert_eq!(c.min_master_volume, 60);
+        assert!(!c.prevent_sleep);
+        assert!(c.is_prayer_enabled(PrayerKind::Subuh));
+        assert_eq!(c.effective_volume(Some(PrayerKind::Ashar)), 75);
+
+        c.prayer_enabled.insert("subuh".to_string(), false);
+        c.prayer_volumes.insert("ashar".to_string(), 150);
+        c.min_master_volume = 120;
+        c.normalize();
+        assert!(!c.is_prayer_enabled(PrayerKind::Subuh));
+        assert!(c.is_prayer_enabled(PrayerKind::Dzuhur));
+        assert_eq!(c.effective_volume(Some(PrayerKind::Ashar)), 100);
+        assert_eq!(c.min_master_volume, 100);
     }
 }
