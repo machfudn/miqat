@@ -67,7 +67,7 @@ impl Logger {
         let offset = FixedOffset::east_opt(offset_secs)
             .unwrap_or_else(|| FixedOffset::east_opt(7 * 3600).unwrap());
         let now = Utc::now().with_timezone(&offset);
-        let full_msg = if matches!(tag, "ERROR" | "AUDIO" | "PANIC") && !msg.contains("Backtrace:") {
+        let full_msg = if matches!(tag, "ERROR" | "PANIC") && !msg.contains("Backtrace:") {
             let bt = std::backtrace::Backtrace::force_capture();
             format!("{msg}\nBacktrace:\n{bt}")
         } else {
@@ -230,5 +230,30 @@ Backtrace:\n\
         assert!(!pruned.contains("frame_lama"));
         assert!(pruned.contains("tepat 7 hari"));
         assert!(pruned.contains("baru"));
+    }
+
+    #[test]
+    fn backtrace_hanya_untuk_error_dan_panic() {
+        let dir = std::env::temp_dir().join(format!("miqat-log-bt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app.log");
+        let log = Logger::open_with_limit(&path, 50_000).unwrap();
+        log.write(7 * 3600, "AUDIO", "mulai bunyi Ashar");
+        log.write(7 * 3600, "ERROR", "gagal membuka file");
+        let content = std::fs::read_to_string(&path).unwrap();
+        let mut audio_line_ok = false;
+        let mut error_has_bt = false;
+        for block in content.split("\n20") {
+            if block.contains("[AUDIO] mulai bunyi Ashar") {
+                audio_line_ok = !block.contains("Backtrace:");
+            }
+            if block.contains("[ERROR] gagal membuka file") {
+                error_has_bt = block.contains("Backtrace:");
+            }
+        }
+        assert!(audio_line_ok, "log AUDIO sukses tidak boleh memuat Backtrace: {content}");
+        assert!(error_has_bt, "log ERROR harus memuat Backtrace: {content}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
