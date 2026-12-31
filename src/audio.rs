@@ -507,6 +507,14 @@ pub struct PlayOptions {
     pub auto_unmute_min: Option<u8>,
 }
 
+fn mci_set_volume_cmd(alias: &str, volume_pct: u8) -> String {
+    format!("setaudio {alias} volume to {}", (volume_pct.min(100) as u32) * 10)
+}
+
+fn should_use_mediaplayer_for_wav(ext: &str, volume_pct: u8) -> bool {
+    ext == "wav" && volume_pct < 100
+}
+
 enum AudioCmd {
     Play {
         path: PathBuf,
@@ -515,6 +523,9 @@ enum AudioCmd {
         opts: PlayOptions,
         info: PlayingInfo,
         reply: std::sync::mpsc::Sender<Result<(), String>>,
+    },
+    SetVolume {
+        volume_pct: u8,
     },
     Pause {
         offset_secs: i32,
@@ -731,29 +742,46 @@ impl Player {
                             .unwrap_or_default();
                         let typ = if ext == "wav" { "waveaudio" } else { "mpegvideo" };
                         let path_disp = path.display().to_string();
+                        let use_wav_mediaplayer = should_use_mediaplayer_for_wav(&ext, volume_pct);
 
-                        let open_cmd = format!("open \"{}\" type {} alias {}", path_disp, typ, alias);
-                        let (code, _) = mci(&open_cmd);
-                        let (code, _) = if code != 0 {
-                            let fallback_open = format!("open \"{}\" alias {}", path_disp, alias);
-                            mci(&fallback_open)
+                        let (code, open_cmd) = if use_wav_mediaplayer {
+                            logger_t.write(
+                                offset_secs,
+                                "AUDIO",
+                                &format!(
+                                    "File .wav dengan volume {volume_pct}% (<100%): menggunakan MediaPlayer agar volume aktif (MCI waveaudio tidak mendukung setaudio)"
+                                ),
+                            );
+                            (u32::MAX, String::new())
                         } else {
-                            (code, String::new())
+                            let open_cmd =
+                                format!("open \"{}\" type {} alias {}", path_disp, typ, alias);
+                            let (code, _) = mci(&open_cmd);
+                            let (code, _) = if code != 0 {
+                                let fallback_open =
+                                    format!("open \"{}\" alias {}", path_disp, alias);
+                                mci(&fallback_open)
+                            } else {
+                                (code, String::new())
+                            };
+                            (code, open_cmd)
                         };
 
                         if code != 0 {
-                            logger_t.write(
-                                offset_secs,
-                                "WARN",
-                                &format!("MCI {code} pada '{open_cmd}', mencoba fallback MediaPlayer untuk {path_disp}"),
-                            );
+                            if !use_wav_mediaplayer {
+                                logger_t.write(
+                                    offset_secs,
+                                    "WARN",
+                                    &format!("MCI {code} pada '{open_cmd}', mencoba fallback MediaPlayer untuk {path_disp}"),
+                                );
+                            }
                             let ps_path = path_disp.replace('\'', "''");
-                            let vol_f = (volume_pct as f32 / 100.0).clamp(0.0, 1.0);
+                            let vol_f = (volume_pct.min(100) as f32 / 100.0).clamp(0.0, 1.0);
                             let script = format!(
                                 "Add-Type -AssemblyName PresentationCore; $p = New-Object System.Windows.Media.MediaPlayer; $p.Volume = {vol_f}; $p.Open([Uri]::new('{ps_path}')); $p.Play(); $w = 0; while (-not $p.NaturalDuration.HasTimeSpan -and $w -lt 10) {{ Start-Sleep -Milliseconds 200; $w++ }}; if ($p.NaturalDuration.HasTimeSpan) {{ while ($p.Position -lt $p.NaturalDuration.TimeSpan) {{ Start-Sleep -Milliseconds 500 }} }}; $p.Close()"
                             );
                             use std::os::windows::process::CommandExt;
-                            const CREATE_NO_WINDOW: u32 = 0x08000000;
+                            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                             let res = match std::process::Command::new("powershell")
                                 .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
                                 .creation_flags(CREATE_NO_WINDOW)
@@ -769,11 +797,16 @@ impl Player {
                                     }
                                     playing_t.store(true, Ordering::SeqCst);
                                     paused_t.store(false, Ordering::SeqCst);
+                                    let backend_lbl = if use_wav_mediaplayer {
+                                        "MediaPlayer"
+                                    } else {
+                                        "fallback MediaPlayer"
+                                    };
                                     logger_t.write(
                                         offset_secs,
                                         "AUDIO",
                                         &format!(
-                                            "mulai bunyi {} ({}) (fallback MediaPlayer) {path_disp} volume {volume_pct} force_host={} {}",
+                                            "mulai bunyi {} ({}) ({backend_lbl}) {path_disp} volume {volume_pct} force_host={} {}",
                                             info.label,
                                             info.mode_str(),
                                             if force_host_audio { "ON" } else { "OFF" },
@@ -787,9 +820,15 @@ impl Player {
                                 }
                                 Err(e) => {
                                     restore_master(&mut saved_master, &logger_t, offset_secs);
-                                    Err(format!(
-                                        "MCI {code} & fallback MediaPlayer gagal (cek Service Audiosrv / perangkat audio): {e}"
-                                    ))
+                                    if use_wav_mediaplayer {
+                                        Err(format!(
+                                            "MediaPlayer untuk .wav (volume {volume_pct}%) gagal dijalankan: {e}"
+                                        ))
+                                    } else {
+                                        Err(format!(
+                                            "MCI {code} & fallback MediaPlayer gagal (cek Service Audiosrv / perangkat audio): {e}"
+                                        ))
+                                    }
                                 }
                             };
                             let _ = reply.send(res);
@@ -807,7 +846,7 @@ impl Player {
                         dur_t.store(total_ms, Ordering::SeqCst);
                         pos_t.store(0, Ordering::SeqCst);
 
-                        let vol_cmd = format!("setaudio {} volume {}", alias, volume_pct as u32 * 10);
+                        let vol_cmd = mci_set_volume_cmd(&alias, volume_pct);
                         let (vcode, _) = mci(&vol_cmd);
                         if vcode != 0 {
                             logger_t.write(
@@ -855,6 +894,19 @@ impl Player {
                             logger_t.write(offset_secs, "WARN", &warn);
                         }
                         let _ = reply.send(Ok(()));
+                    }
+                    Ok(AudioCmd::SetVolume { volume_pct }) => {
+                        if let Some(alias) = active_alias.as_deref() {
+                            let vol_cmd = mci_set_volume_cmd(alias, volume_pct);
+                            let (vcode, _) = mci(&vol_cmd);
+                            if vcode != 0 {
+                                logger_t.write(
+                                    active_offset,
+                                    "WARN",
+                                    &format!("MCI {vcode} pada perintah live '{vol_cmd}'"),
+                                );
+                            }
+                        }
                     }
                     Ok(AudioCmd::Pause { offset_secs }) => {
                         if let Some(alias) = active_alias.as_deref() {
@@ -1017,6 +1069,10 @@ impl Player {
 
     pub fn seek(&self, pos_ms: u64) {
         let _ = self.tx.send(AudioCmd::Seek { pos_ms });
+    }
+
+    pub fn set_volume(&self, volume_pct: u8) {
+        let _ = self.tx.send(AudioCmd::SetVolume { volume_pct });
     }
 
     pub fn playing_info(&self) -> Option<PlayingInfo> {
@@ -1194,5 +1250,16 @@ mod test {
             Some(0)
         );
         assert_eq!(parse_powercfg_ac_index("tanpa data"), None);
+    }
+
+    #[test]
+    fn mci_set_volume_syntax_dan_wav_fallback() {
+        assert_eq!(mci_set_volume_cmd("mq1", 80), "setaudio mq1 volume to 800");
+        assert_eq!(mci_set_volume_cmd("mq2", 0), "setaudio mq2 volume to 0");
+        assert_eq!(mci_set_volume_cmd("mq3", 150), "setaudio mq3 volume to 1000");
+
+        assert!(should_use_mediaplayer_for_wav("wav", 50));
+        assert!(!should_use_mediaplayer_for_wav("wav", 100));
+        assert!(!should_use_mediaplayer_for_wav("mp3", 50));
     }
 }

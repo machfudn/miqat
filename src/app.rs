@@ -1575,15 +1575,22 @@ impl eframe::App for MiqatApp {
                     if should_refresh_health {
                         self.health_ctx = Some(crate::audio::probe_audio_context());
                         self.health_sleep_secs = crate::audio::query_sleep_timeout_secs();
+                        if let Some(actual) = read_rdp_host_audio_policy() {
+                            self.cfg.force_host_audio = actual;
+                        }
                         self.health_last_poll = Some(std::time::Instant::now());
                     }
 
                     egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.strong("Status Audio & Sistem");
                             if ui.small_button("Periksa Ulang").clicked() {
                                 self.health_ctx = Some(crate::audio::probe_audio_context());
                                 self.health_sleep_secs = crate::audio::query_sleep_timeout_secs();
+                                if let Some(actual) = read_rdp_host_audio_policy() {
+                                    self.cfg.force_host_audio = actual;
+                                }
                                 self.health_last_poll = Some(std::time::Instant::now());
                             }
                         });
@@ -1622,7 +1629,22 @@ impl eframe::App for MiqatApp {
 
                     ui.horizontal(|ui| {
                         ui.label(format!("Volume Global: {}", self.cfg.volume));
-                        ui.add(egui::Slider::new(&mut self.cfg.volume, 0..=100).text(""));
+                        if ui
+                            .add(egui::Slider::new(&mut self.cfg.volume, 0..=100).text(""))
+                            .changed()
+                            && self.shared.player.is_playing()
+                        {
+                            let has_override = self
+                                .shared
+                                .player
+                                .playing_info()
+                                .and_then(|i| i.kind)
+                                .map(|k| self.cfg.prayer_volumes.contains_key(k.key()))
+                                .unwrap_or(false);
+                            if !has_override {
+                                self.shared.player.set_volume(self.cfg.volume);
+                            }
+                        }
                     });
                     ui.checkbox(
                         &mut self.cfg.auto_unmute_master,
@@ -1769,10 +1791,30 @@ impl eframe::App for MiqatApp {
                                     .changed()
                                 {
                                     self.cfg.prayer_volumes.insert(kind.key().to_string(), vol_val);
+                                    if self.shared.player.is_playing()
+                                        && self
+                                            .shared
+                                            .player
+                                            .playing_info()
+                                            .and_then(|i| i.kind)
+                                            == Some(kind)
+                                    {
+                                        self.shared.player.set_volume(vol_val);
+                                    }
                                 }
                                 if custom_vol.is_some() {
                                     if ui.small_button("Reset Global").clicked() {
                                         self.cfg.prayer_volumes.remove(kind.key());
+                                        if self.shared.player.is_playing()
+                                            && self
+                                                .shared
+                                                .player
+                                                .playing_info()
+                                                .and_then(|i| i.kind)
+                                                == Some(kind)
+                                        {
+                                            self.shared.player.set_volume(self.cfg.volume);
+                                        }
                                     }
                                 } else {
                                     ui.weak("(global)");
@@ -2503,21 +2545,81 @@ mod test {
     }
 }
 
+const RDP_POLICY_KEY: &str =
+    r"HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services";
+
+fn parse_reg_dword_value(output: &str, value_name: &str) -> Option<u32> {
+    for line in output.lines() {
+        let mut parts = line.split_whitespace();
+        let name = parts.next()?;
+        if !name.eq_ignore_ascii_case(value_name) {
+            continue;
+        }
+        let typ = parts.next()?;
+        if !typ.eq_ignore_ascii_case("REG_DWORD") {
+            continue;
+        }
+        let val = parts.next()?;
+        if let Some(hex) = val.strip_prefix("0x").or_else(|| val.strip_prefix("0X")) {
+            return u32::from_str_radix(hex, 16).ok();
+        }
+        return val.parse::<u32>().ok();
+    }
+    None
+}
+
+fn read_rdp_host_audio_policy() -> Option<bool> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new("reg.exe")
+        .args(["query", RDP_POLICY_KEY, "/v", "fDisableAudio"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_reg_dword_value(&text, "fDisableAudio").map(|v| v != 0)
+}
+
 fn apply_rdp_host_audio_policy(enable: bool) -> Result<(), String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
 
+    #[repr(C)]
+    struct ShellExecuteInfoW {
+        cb_size: u32,
+        f_mask: u32,
+        hwnd: usize,
+        lp_verb: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show: i32,
+        h_inst_app: usize,
+        lp_id_list: *mut std::ffi::c_void,
+        lp_class: *const u16,
+        hkey_class: usize,
+        dw_hot_key: u32,
+        h_icon_or_monitor: usize,
+        h_process: usize,
+    }
+
     #[link(name = "shell32")]
     extern "system" {
-        fn ShellExecuteW(
-            hwnd: usize,
-            lp_operation: *const u16,
-            lp_file: *const u16,
-            lp_parameters: *const u16,
-            lp_directory: *const u16,
-            n_show_cmd: i32,
-        ) -> usize;
+        fn ShellExecuteExW(p_exec_info: *mut ShellExecuteInfoW) -> i32;
     }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WaitForSingleObject(h_handle: usize, dw_milliseconds: u32) -> u32;
+        fn GetExitCodeProcess(h_process: usize, lp_exit_code: *mut u32) -> i32;
+        fn CloseHandle(h_object: usize) -> i32;
+    }
+
+    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+    const WAIT_OBJECT_0: u32 = 0;
 
     fn to_wide(s: &str) -> Vec<u16> {
         OsStr::new(s)
@@ -2528,25 +2630,59 @@ fn apply_rdp_host_audio_policy(enable: bool) -> Result<(), String> {
 
     let val = if enable { "1" } else { "0" };
     let params = format!(
-        "add \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services\" /v fDisableAudio /t REG_DWORD /d {val} /f"
+        "add \"{RDP_POLICY_KEY}\" /v fDisableAudio /t REG_DWORD /d {val} /f"
     );
     let verb = to_wide("runas");
     let file = to_wide("reg.exe");
     let args = to_wide(&params);
 
-    let res = unsafe {
-        ShellExecuteW(
-            0,
-            verb.as_ptr(),
-            file.as_ptr(),
-            args.as_ptr(),
-            std::ptr::null(),
-            0, // SW_HIDE
-        )
+    let mut sei = ShellExecuteInfoW {
+        cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+        f_mask: SEE_MASK_NOCLOSEPROCESS,
+        hwnd: 0,
+        lp_verb: verb.as_ptr(),
+        lp_file: file.as_ptr(),
+        lp_parameters: args.as_ptr(),
+        lp_directory: std::ptr::null(),
+        n_show: 0, // SW_HIDE
+        h_inst_app: 0,
+        lp_id_list: std::ptr::null_mut(),
+        lp_class: std::ptr::null(),
+        hkey_class: 0,
+        dw_hot_key: 0,
+        h_icon_or_monitor: 0,
+        h_process: 0,
     };
-    if res > 32 {
-        Ok(())
-    } else {
-        Err(format!("UAC dibatalkan atau gagal (kode {res})"))
+
+    let launched = unsafe { ShellExecuteExW(&mut sei) };
+    if launched == 0 {
+        return Err("UAC dibatalkan atau gagal menjalankan reg.exe".to_string());
+    }
+
+    if sei.h_process != 0 {
+        let wait = unsafe { WaitForSingleObject(sei.h_process, 15_000) };
+        let mut exit_code: u32 = u32::MAX;
+        let got_exit = if wait == WAIT_OBJECT_0 {
+            unsafe { GetExitCodeProcess(sei.h_process, &mut exit_code) != 0 }
+        } else {
+            false
+        };
+        unsafe { CloseHandle(sei.h_process) };
+        if wait != WAIT_OBJECT_0 {
+            return Err("Timeout menunggu reg.exe selesai".to_string());
+        }
+        if !got_exit || exit_code != 0 {
+            return Err(format!("reg.exe gagal (exit code {exit_code})"));
+        }
+    }
+
+    match read_rdp_host_audio_policy() {
+        Some(actual) if actual == enable => Ok(()),
+        Some(actual) => Err(format!(
+            "Verifikasi registry gagal: diharapkan {}, terbaca {}",
+            if enable { "1" } else { "0" },
+            if actual { "1" } else { "0" }
+        )),
+        None => Err("Verifikasi registry gagal: nilai fDisableAudio tidak terbaca".to_string()),
     }
 }
