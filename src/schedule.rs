@@ -12,13 +12,7 @@ use std::time::Duration;
 pub struct DaySchedule {
     pub date: String,
     #[serde(default)]
-    pub imsak: String,
-    #[serde(default)]
     pub subuh: String,
-    #[serde(default)]
-    pub terbit: String,
-    #[serde(default)]
-    pub dhuha: String,
     #[serde(default)]
     pub dzuhur: String,
     #[serde(default)]
@@ -42,16 +36,13 @@ impl DaySchedule {
         }
     }
 
-    pub fn rows(&self) -> Vec<(&'static str, &str, Option<PrayerKind>)> {
+    pub fn rows(&self) -> Vec<(&'static str, &str, PrayerKind)> {
         vec![
-            ("Imsak", &self.imsak, None),
-            ("Subuh", &self.subuh, Some(PrayerKind::Subuh)),
-            ("Terbit", &self.terbit, None),
-            ("Dhuha", &self.dhuha, None),
-            ("Dzuhur", &self.dzuhur, Some(PrayerKind::Dzuhur)),
-            ("Ashar", &self.ashar, Some(PrayerKind::Ashar)),
-            ("Maghrib", &self.maghrib, Some(PrayerKind::Maghrib)),
-            ("Isya", &self.isya, Some(PrayerKind::Isya)),
+            ("Subuh", &self.subuh, PrayerKind::Subuh),
+            ("Dzuhur", &self.dzuhur, PrayerKind::Dzuhur),
+            ("Ashar", &self.ashar, PrayerKind::Ashar),
+            ("Maghrib", &self.maghrib, PrayerKind::Maghrib),
+            ("Isya", &self.isya, PrayerKind::Isya),
         ]
     }
 }
@@ -61,6 +52,8 @@ pub struct City {
     pub id: String,
     pub name: String,
     pub province: String,
+    pub kecamatan: String,
+    pub kelurahan: String,
     pub slug: String,
     pub lat: f64,
     pub lng: f64,
@@ -73,6 +66,8 @@ impl City {
             id: cfg.kota_id.clone(),
             name: cfg.kota_nama.clone(),
             province: cfg.provinsi.clone(),
+            kecamatan: cfg.kecamatan.clone(),
+            kelurahan: cfg.kelurahan.clone(),
             slug: cfg.slug.clone(),
             lat: cfg.lat,
             lng: cfg.lng,
@@ -224,10 +219,7 @@ pub fn parse_myquran_search(v: &serde_json::Value) -> Result<Vec<City>, String> 
 pub fn parse_myquran_day(x: &serde_json::Value, src: &str) -> DaySchedule {
     DaySchedule {
         date: s(x, "date"),
-        imsak: s(x, "imsak"),
         subuh: s(x, "subuh"),
-        terbit: s(x, "terbit"),
-        dhuha: s(x, "dhuha"),
         dzuhur: s(x, "dzuhur"),
         ashar: s(x, "ashar"),
         maghrib: s(x, "maghrib"),
@@ -264,10 +256,7 @@ pub fn parse_sihat_month(v: &serde_json::Value, src: &str) -> Result<Vec<DaySche
     for x in data {
         out.push(DaySchedule {
             date: s(x, "tanggal_masehi"),
-            imsak: s(x, "imsak"),
             subuh: s(x, "subuh"),
-            terbit: String::new(),
-            dhuha: String::new(),
             dzuhur: s(x, "zuhur"),
             ashar: s(x, "ashar"),
             maghrib: s(x, "maghrib"),
@@ -341,10 +330,7 @@ pub fn parse_equran_month(v: &serde_json::Value, src: &str) -> Result<Vec<DaySch
         .iter()
         .map(|x| DaySchedule {
             date: s(x, "tanggal_lengkap"),
-            imsak: s(x, "imsak"),
             subuh: s(x, "subuh"),
-            terbit: s(x, "terbit"),
-            dhuha: s(x, "dhuha"),
             dzuhur: s(x, "dzuhur"),
             ashar: s(x, "ashar"),
             maghrib: s(x, "maghrib"),
@@ -366,6 +352,7 @@ pub fn parse_zakiego_search(v: &serde_json::Value) -> Result<Vec<City>, String> 
             lat: x.get("latitude").and_then(|n| n.as_f64()).unwrap_or(0.0),
             lng: x.get("longitude").and_then(|n| n.as_f64()).unwrap_or(0.0),
             timezone: s(x, "timezone"),
+            ..Default::default()
         })
         .filter(|c| !c.slug.is_empty())
         .collect())
@@ -375,10 +362,7 @@ fn parse_zakiego_day(x: &serde_json::Value, src: &str) -> Result<DaySchedule, St
     let t = x.get("times").ok_or("times tidak ada")?;
     Ok(DaySchedule {
         date: s(x, "date"),
-        imsak: s(x, "imsak"),
         subuh: s(t, "fajr"),
-        terbit: s(t, "sunrise"),
-        dhuha: s(t, "dhuha"),
         dzuhur: s(t, "dhuhr"),
         ashar: s(t, "asr"),
         maghrib: s(t, "maghrib"),
@@ -416,10 +400,7 @@ pub fn parse_aladhan_month(v: &serde_json::Value, src: &str) -> Result<Vec<DaySc
         };
         out.push(DaySchedule {
             date,
-            imsak: trim_suffix_time(&s(t, "Imsak")),
             subuh: trim_suffix_time(&s(t, "Fajr")),
-            terbit: trim_suffix_time(&s(t, "Sunrise")),
-            dhuha: String::new(),
             dzuhur: trim_suffix_time(&s(t, "Dhuhr")),
             ashar: trim_suffix_time(&s(t, "Asr")),
             maghrib: trim_suffix_time(&s(t, "Maghrib")),
@@ -766,6 +747,8 @@ impl Provider for Aladhan {
                 cfg.kota_nama.clone()
             },
             province: cfg.provinsi.clone(),
+            kecamatan: cfg.kecamatan.clone(),
+            kelurahan: cfg.kelurahan.clone(),
             slug: cfg.slug.clone(),
             lat: cfg.lat,
             lng: cfg.lng,
@@ -851,6 +834,24 @@ pub fn geocode_wilayah(agent: &ureq::Agent, query: &str) -> Result<Vec<City>, St
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        let kelurahan = addr
+            .and_then(|a| {
+                a.get("suburb")
+                    .or_else(|| a.get("village"))
+                    .or_else(|| a.get("quarter"))
+                    .or_else(|| a.get("neighbourhood"))
+            })
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let kecamatan = addr
+            .and_then(|a| {
+                a.get("city_district")
+                    .or_else(|| a.get("district"))
+            })
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         let kota = addr
             .and_then(|a| {
                 a.get("city")
@@ -866,6 +867,8 @@ pub fn geocode_wilayah(agent: &ureq::Agent, query: &str) -> Result<Vec<City>, St
             id: format!("{lat:.4},{lng:.4}"),
             name: display,
             province: prov,
+            kecamatan,
+            kelurahan,
             slug: kota,
             lat,
             lng,
@@ -1339,8 +1342,6 @@ mod test {
         let v = fixture("sihat_bulanan.json");
         let days = parse_sihat_month(&v, "SIHAT Kemenag").unwrap();
         assert_eq!(days[0].dzuhur, "11:24");
-        assert_eq!(days[0].terbit, "");
-        assert_eq!(days[0].dhuha, "");
     }
 
     #[test]
