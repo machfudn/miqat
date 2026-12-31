@@ -293,6 +293,123 @@ fn provider_label(id: &str) -> &'static str {
     }
 }
 
+fn provider_short_name(id: &str) -> &'static str {
+    match id {
+        "myquran" => "MyQuran v2",
+        "sihat" => "SIHAT Kemenag",
+        "equran" => "EQuran.id",
+        "zakiego" => "ZAKIEGO",
+        "aladhan" => "Aladhan",
+        _ => "MyQuran v2",
+    }
+}
+
+fn tz_short_label(tz: &str) -> &'static str {
+    match tz {
+        "Asia/Makassar" => "WITA",
+        "Asia/Jayapura" => "WIT",
+        _ => "WIB",
+    }
+}
+
+fn format_location_title(cfg: &Config) -> String {
+    let kota = cfg.kota_nama.trim();
+    let kel = cfg.kelurahan.trim();
+    let kec = cfg.kecamatan.trim();
+    let area = if !kel.is_empty() { kel } else { kec };
+
+    if !area.is_empty() {
+        // Jika area sudah mengandung nama kota (mis. fallback input "Utan Kayu, Jakarta Timur"),
+        // tampilkan langsung tanpa menduplikasi kota.
+        if kota.is_empty()
+            || area.eq_ignore_ascii_case(kota)
+            || area.to_ascii_lowercase().contains(&kota.to_ascii_lowercase())
+        {
+            area.to_string()
+        } else {
+            format!("{area}, {kota}")
+        }
+    } else if !kota.is_empty() {
+        kota.to_string()
+    } else {
+        "Jadwal Sholat — Lokasi belum dipilih".to_string()
+    }
+}
+
+fn format_location_subtitle(cfg: &Config) -> String {
+    let prov = cfg.provinsi.trim();
+    let title = format_location_title(cfg);
+    let kota = cfg.kota_nama.trim();
+    if prov.is_empty()
+        || prov.eq_ignore_ascii_case(kota)
+        || prov.eq_ignore_ascii_case(&title)
+        || title.to_ascii_lowercase().contains(&prov.to_ascii_lowercase())
+    {
+        String::new()
+    } else {
+        prov.to_string()
+    }
+}
+
+fn format_indo_date(date: chrono::NaiveDate) -> String {
+    use chrono::Datelike;
+    let hari = match date.weekday() {
+        chrono::Weekday::Mon => "Senin",
+        chrono::Weekday::Tue => "Selasa",
+        chrono::Weekday::Wed => "Rabu",
+        chrono::Weekday::Thu => "Kamis",
+        chrono::Weekday::Fri => "Jumat",
+        chrono::Weekday::Sat => "Sabtu",
+        chrono::Weekday::Sun => "Minggu",
+    };
+    let bulan = match date.month() {
+        1 => "Januari",
+        2 => "Februari",
+        3 => "Maret",
+        4 => "April",
+        5 => "Mei",
+        6 => "Juni",
+        7 => "Juli",
+        8 => "Agustus",
+        9 => "September",
+        10 => "Oktober",
+        11 => "November",
+        12 => "Desember",
+        _ => "",
+    };
+    format!("{hari}, {} {bulan} {}", date.day(), date.year())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowStatus {
+    Next,
+    Upcoming,
+    Done,
+    Disabled,
+    Unavailable,
+}
+
+fn compute_row_status(
+    jam: &str,
+    pk: PrayerKind,
+    next_kind: Option<PrayerKind>,
+    now_time: chrono::NaiveTime,
+    cfg: &Config,
+) -> RowStatus {
+    let is_past = chrono::NaiveTime::parse_from_str(jam.trim(), "%H:%M")
+        .map(|t| t <= now_time)
+        .unwrap_or(false);
+    if !cfg.is_prayer_enabled(pk) {
+        RowStatus::Disabled
+    } else if Some(pk) == next_kind {
+        RowStatus::Next
+    } else if is_past {
+        RowStatus::Done
+    } else {
+        RowStatus::Upcoming
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MenuSection {
     JadwalSholat,
@@ -560,6 +677,9 @@ impl MiqatApp {
         if !city.province.is_empty() {
             self.cfg.provinsi = city.province.clone();
         }
+        // Mode kota: bersihkan area presisi agar kembali ke tampilan kota.
+        self.cfg.kecamatan.clear();
+        self.cfg.kelurahan.clear();
         self.cfg.slug = city.slug.clone();
         if city.lat != 0.0 {
             self.cfg.lat = city.lat;
@@ -850,22 +970,31 @@ impl eframe::App for MiqatApp {
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             if self.active_menu == MenuSection::JadwalSholat {
-            // Header.
-            ui.horizontal(|ui| {
-                let kota = if shared_cfg.kota_nama.is_empty() {
-                    "Belum dipilih".to_string()
-                } else {
-                    shared_cfg.kota_nama.clone()
-                };
-                ui.heading(format!("Miqat Adzan — {kota}"));
-                ui.label(provider_label(&shared_cfg.kota_provider));
-            });
-            if !view.source_label.is_empty() {
-                ui.label(format!("Sumber: {}", view.source_label));
+            // Header lokasi & waktu lokal yang kontekstual.
+            let now_here = self.now_local(&shared_cfg.timezone);
+            let tz_lbl = tz_short_label(&shared_cfg.timezone);
+            let kota_judul = format_location_title(&shared_cfg);
+            ui.heading(kota_judul);
+            let subloc = format_location_subtitle(&shared_cfg);
+            if !subloc.is_empty() {
+                ui.label(egui::RichText::new(subloc).weak());
             }
-            if let Some(at) = &view.cache_at {
+            ui.label(format!(
+                "{} · {} {tz_lbl}",
+                format_indo_date(now_here.date_naive()),
+                now_here.format("%H:%M:%S")
+            ));
+
+            let source_name = if shared_cfg.manual_mode {
+                "Mode Manual (Offline)".to_string()
+            } else if !view.source_label.is_empty() {
+                view.source_label.clone()
+            } else {
+                provider_short_name(&shared_cfg.kota_provider).to_string()
+            };
+            let updated_part = view.cache_at.as_ref().map(|at| {
                 let raw = at.strip_prefix("cache ").unwrap_or(at.as_str());
-                let formatted_at = if raw.len() >= 16 {
+                if raw.len() >= 16 {
                     if let Ok(nd) = chrono::NaiveDate::parse_from_str(&raw[..10], "%Y-%m-%d") {
                         format!("{}{}", nd.format("%d-%m-%Y"), &raw[10..16])
                     } else {
@@ -879,29 +1008,36 @@ impl eframe::App for MiqatApp {
                     }
                 } else {
                     raw.to_string()
-                };
-                ui.label(format!("Data diambil: {formatted_at}"));
+                }
+            });
+            match updated_part {
+                Some(upd) => {
+                    ui.label(egui::RichText::new(format!("Sumber: {source_name} · Diperbarui {upd}")).weak());
+                }
+                None => {
+                    ui.label(egui::RichText::new(format!("Sumber: {source_name}")).weak());
+                }
             }
             if !view.status.is_empty() {
                 ui.label(&view.status);
             }
 
-            if shared_cfg.kota_id.trim().is_empty() {
+            if !shared_cfg.manual_mode && shared_cfg.kota_id.trim().is_empty() {
                 ui.group(|ui| {
                     ui.label(
                         egui::RichText::new(
-                            "Pilih kota terlebih dahulu di Pengaturan — jadwal belum dimuat.",
+                            "Lokasi belum dipilih. Pilih kota di menu Sumber Data & API untuk memuat jadwal.",
                         )
                         .strong(),
                     );
                 });
             }
 
-            // Banner audio nada tes (kontingensi Langkah 8).
+            // Banner audio bawaan.
             if shared_cfg.audio.is_empty() {
                 ui.group(|ui| {
                     ui.label(egui::RichText::new(
-                        "Audio masih nada tes — Pilih berkas MP3 adzan Anda di bagian Audio",
+                        "Audio masih memakai nada bawaan. Pilih berkas MP3/WAV adzan di bagian Audio per waktu atau menu Audio & Pengingat.",
                     ));
                 });
             }
@@ -924,15 +1060,33 @@ impl eframe::App for MiqatApp {
                     if let Some((k, jam, cd)) = self.next_prayer(today, &shared_cfg.timezone) {
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
-                                ui.label(egui::RichText::new("Waktu Sholat Berikutnya").small().weak());
-                                ui.heading(format!("{} — {}", k.label(), jam));
+                                ui.label(egui::RichText::new("Waktu Sholat Berikutnya").weak());
+                                ui.heading(format!("{} — {jam} {tz_lbl}", k.label()));
+                                let mut notes = Vec::new();
+                                let off = shared_cfg.offsets.get(k.key()).copied().unwrap_or(0);
+                                if off != 0 {
+                                    notes.push(format!("Koreksi jadwal {off:+} menit"));
+                                }
+                                if shared_cfg.pre_adzan_minutes > 0 {
+                                    notes.push(format!("Pengingat aktif {} menit sebelumnya", shared_cfg.pre_adzan_minutes));
+                                }
+                                if !shared_cfg.is_prayer_enabled(k) {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(235, 165, 50),
+                                        "Adzan dinonaktifkan untuk waktu ini",
+                                    );
+                                }
+                                if !notes.is_empty() {
+                                    ui.label(egui::RichText::new(notes.join(" · ")).weak());
+                                }
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(egui::RichText::new("tersisa").weak());
                                 ui.heading(egui::RichText::new(cd).strong());
                             });
                         });
                     } else {
-                        ui.label("Berikutnya: — (hari ini selesai / jadwal kosong)");
+                        ui.label("Seluruh waktu sholat hari ini telah selesai atau jadwal belum tersedia.");
                     }
                 });
             }
@@ -941,74 +1095,97 @@ impl eframe::App for MiqatApp {
 
             // Tabel hari ini.
             ui.label(egui::RichText::new("Jadwal hari ini").strong());
-            let rows: Vec<(String, String, Option<PrayerKind>, bool)> = if let Some(today) = &view.today {
+            let now_time = now_here.time();
+            let rows: Vec<(String, String, PrayerKind, RowStatus)> = if let Some(today) = &view.today {
                 let nxt = self.next_prayer(today, &shared_cfg.timezone).map(|(k, _, _)| k);
                 today
                     .rows()
                     .into_iter()
                     .map(|(label, jam, pk)| {
-                        let lewat = pk.map(|k| Some(k) != nxt).unwrap_or(false);
+                        let st = compute_row_status(jam, pk, nxt, now_time, &shared_cfg);
                         let jam2 = if jam.is_empty() { "—".to_string() } else { jam.to_string() };
-                        (label.to_string(), jam2, pk, lewat)
+                        (label.to_string(), jam2, pk, st)
                     })
                     .collect()
             } else {
                 crate::schedule::DaySchedule::default()
                     .rows()
                     .into_iter()
-                    .map(|(l, _, pk)| (l.to_string(), "—".to_string(), pk, false))
+                    .map(|(l, _, pk)| (l.to_string(), "—".to_string(), pk, RowStatus::Unavailable))
                     .collect()
             };
             let mut test_click: Option<PrayerKind> = None;
             egui::Grid::new("hari_ini")
                 .striped(true)
+                .min_col_width(92.0)
                 .show(ui, |ui| {
-                    for (label, jam, pk, lewat) in &rows {
-                        if *lewat {
-                            ui.label(egui::RichText::new(label).weak());
+                    for h in ["Waktu", "Jam", "Aksi"] {
+                        ui.label(egui::RichText::new(h).strong().weak());
+                    }
+                    ui.end_row();
+                    for (label, jam, pk, status) in &rows {
+                        let is_muted = *status == RowStatus::Done;
+                        let is_next = *status == RowStatus::Next;
+                        let lbl_txt = if is_next {
+                            egui::RichText::new(label).strong()
+                        } else if is_muted {
+                            egui::RichText::new(label).weak()
                         } else {
-                            ui.label(label);
-                        }
-                        ui.label(jam);
-                        if let Some(k) = pk {
-                            let is_this_playing = self.shared.player.is_playing()
-                                && self
-                                    .shared
-                                    .player
-                                    .playing_info()
-                                    .and_then(|i| i.kind)
-                                    == Some(*k);
-                            let is_auto_playing = self.shared.player.is_playing()
-                                && self
-                                    .shared
-                                    .player
-                                    .playing_info()
-                                    .map(|i| i.is_auto)
-                                    .unwrap_or(false);
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add_enabled(!is_auto_playing, egui::Button::new("Mainkan"))
-                                    .clicked()
-                                {
-                                    test_click = Some(*k);
-                                }
-                                if is_this_playing {
-                                    let off = self.shared.lock().config.offset_secs();
-                                    if self.shared.player.is_paused() {
-                                        if ui.button("Lanjutkan").clicked() {
-                                            self.shared.player.resume(off);
-                                        }
-                                    } else if ui.button("Jeda").clicked() {
-                                        self.shared.player.pause(off);
-                                    }
-                                    if ui.button("Berhenti").clicked() {
-                                        self.shared.player.stop(off);
-                                    }
-                                }
-                            });
+                            egui::RichText::new(label)
+                        };
+                        ui.label(lbl_txt);
+
+                        let off = shared_cfg.offsets.get(pk.key()).copied().unwrap_or(0);
+                        let jam_display = if off != 0 {
+                            format!("{jam} ({off:+} mnt)")
                         } else {
-                            ui.label("");
-                        }
+                            jam.clone()
+                        };
+                        let jam_txt = if is_next {
+                            egui::RichText::new(jam_display).strong()
+                        } else if is_muted {
+                            egui::RichText::new(jam_display).weak()
+                        } else {
+                            egui::RichText::new(jam_display)
+                        };
+                        ui.label(jam_txt);
+
+                        let k = *pk;
+                        let is_this_playing = self.shared.player.is_playing()
+                            && self
+                                .shared
+                                .player
+                                .playing_info()
+                                .and_then(|i| i.kind)
+                                == Some(k);
+                        let is_auto_playing = self.shared.player.is_playing()
+                            && self
+                                .shared
+                                .player
+                                .playing_info()
+                                .map(|i| i.is_auto)
+                                .unwrap_or(false);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(!is_auto_playing, egui::Button::new("Mainkan"))
+                                .clicked()
+                            {
+                                test_click = Some(k);
+                            }
+                            if is_this_playing {
+                                let off = self.shared.lock().config.offset_secs();
+                                if self.shared.player.is_paused() {
+                                    if ui.button("Lanjutkan").clicked() {
+                                        self.shared.player.resume(off);
+                                    }
+                                } else if ui.button("Jeda").clicked() {
+                                    self.shared.player.pause(off);
+                                }
+                                if ui.button("Berhenti").clicked() {
+                                    self.shared.player.stop(off);
+                                }
+                            }
+                        });
                         ui.end_row();
                     }
                 });
@@ -1020,6 +1197,7 @@ impl eframe::App for MiqatApp {
 
             // Audio per waktu.
             ui.label(egui::RichText::new("Audio per waktu").strong());
+            ui.label(egui::RichText::new("Berkas audio yang dipakai saat adzan otomatis.").weak());
             let mut browse_click: Option<PrayerKind> = None;
             let mut test_click2: Option<PrayerKind> = None;
             for k in PrayerKind::ALL {
@@ -1029,14 +1207,24 @@ impl eframe::App for MiqatApp {
                     .file_name()
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_else(|| "default.mp3 (bawaan)".to_string());
-                let nama = if aktif.1 {
-                    format!("{nama} (bawaan)")
-                } else {
+                let mut meta = Vec::new();
+                if aktif.1 {
+                    meta.push("bawaan".to_string());
+                }
+                if !shared_cfg.is_prayer_enabled(k) {
+                    meta.push("adzan nonaktif".to_string());
+                }
+                if let Some(v) = shared_cfg.prayer_volumes.get(k.key()) {
+                    meta.push(format!("vol {v}%"));
+                }
+                let nama_disp = if meta.is_empty() {
                     nama
+                } else {
+                    format!("{nama} ({})", meta.join(", "))
                 };
                 ui.horizontal(|ui| {
-                    ui.label(format!("{}:", k.label()));
-                    ui.label(&nama);
+                    ui.add_sized([68.0, 18.0], egui::Label::new(format!("{}:", k.label())));
+                    ui.label(&nama_disp);
                     if ui.button("Pilih Berkas…").clicked() {
                         browse_click = Some(k);
                     }
@@ -1348,7 +1536,12 @@ impl eframe::App for MiqatApp {
                             self.cfg.kota_id = c.id.clone();
                             self.cfg.kota_nama = if c.slug.is_empty() { c.name.clone() } else { c.slug.clone() };
                             self.cfg.provinsi = c.province.clone();
-                            self.cfg.kelurahan = self.geo_q.clone();
+                            self.cfg.kecamatan = c.kecamatan.clone();
+                            self.cfg.kelurahan = if !c.kelurahan.is_empty() || !c.kecamatan.is_empty() {
+                                c.kelurahan.clone()
+                            } else {
+                                self.geo_q.trim().to_string()
+                            };
                             self.cfg.lat = c.lat;
                             self.cfg.lng = c.lng;
                             self.geo_status = format!("Dipilih: {:.4}, {:.4} (Provider: Aladhan)", c.lat, c.lng);
@@ -2141,7 +2334,7 @@ impl eframe::App for MiqatApp {
                             .striped(true)
                             .min_col_width(col_w)
                             .show(ui, |ui| {
-                            for h in ["Tanggal", "Subuh", "Dzuhur", "Ashar", "Maghrib", "Isya", "Custom"] {
+                            for h in ["Tanggal", "Subuh", "Dzuhur", "Ashar", "Maghrib", "Isya", "Khusus"] {
                                 ui.label(egui::RichText::new(h).strong());
                             }
                             ui.end_row();
@@ -2151,8 +2344,9 @@ impl eframe::App for MiqatApp {
                                 .filter(|d| d.date >= hari_ini)
                                 .collect();
                             if upcoming.is_empty() {
-                                for _ in 0..7 {
-                                    ui.label("—");
+                                ui.label(egui::RichText::new("Belum ada jadwal untuk sisa bulan ini.").weak());
+                                for _ in 0..6 {
+                                    ui.label("");
                                 }
                                 ui.end_row();
                             } else {
@@ -2162,7 +2356,7 @@ impl eframe::App for MiqatApp {
                                         .map(|nd| nd.format("%d-%m-%Y").to_string())
                                         .unwrap_or_else(|_| d.date.clone());
                                     let tgl = if ini {
-                                        egui::RichText::new(ddmmyyyy).strong()
+                                        egui::RichText::new(format!("{ddmmyyyy} (Hari ini)")).strong()
                                     } else {
                                         egui::RichText::new(ddmmyyyy)
                                     };
@@ -2259,6 +2453,53 @@ mod test {
         assert!(r.is_err(), "berkas >20MB harus ditolak: {r:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn helper_label_jadwal_sholat() {
+        assert_eq!(tz_short_label("Asia/Jakarta"), "WIB");
+        assert_eq!(tz_short_label("Asia/Makassar"), "WITA");
+        assert_eq!(tz_short_label("Asia/Jayapura"), "WIT");
+        assert_eq!(provider_short_name("myquran"), "MyQuran v2");
+        assert!(!provider_short_name("myquran").contains("Gratis"));
+
+        // Mode kota.
+        let mut cfg = Config::default();
+        cfg.kota_nama = "KOTA KEDIRI".to_string();
+        cfg.provinsi = "Jawa Timur".to_string();
+        assert_eq!(format_location_title(&cfg), "KOTA KEDIRI");
+        assert_eq!(format_location_subtitle(&cfg), "Jawa Timur");
+
+        // Mode kota saat provinsi sama dengan kota.
+        let mut cfg_same = Config::default();
+        cfg_same.kota_nama = "Daerah Khusus Ibukota Jakarta".to_string();
+        cfg_same.provinsi = "Daerah Khusus Ibukota Jakarta".to_string();
+        assert_eq!(format_location_title(&cfg_same), "Daerah Khusus Ibukota Jakarta");
+        assert_eq!(format_location_subtitle(&cfg_same), "");
+
+        // Mode presisi (kelurahan + kota + provinsi).
+        let mut cfg_prec = Config::default();
+        cfg_prec.kelurahan = "Utan Kayu".to_string();
+        cfg_prec.kecamatan = "Matraman".to_string();
+        cfg_prec.kota_nama = "Jakarta Timur".to_string();
+        cfg_prec.provinsi = "Daerah Khusus Ibukota Jakarta".to_string();
+        assert_eq!(format_location_title(&cfg_prec), "Utan Kayu, Jakarta Timur");
+        assert_eq!(format_location_subtitle(&cfg_prec), "Daerah Khusus Ibukota Jakarta");
+
+        // Mode presisi (hanya kecamatan + kota).
+        cfg.kecamatan = "Mojoroto".to_string();
+        assert_eq!(format_location_title(&cfg), "Mojoroto, KOTA KEDIRI");
+        assert_eq!(format_location_subtitle(&cfg), "Jawa Timur");
+
+        let nd = chrono::NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
+        assert_eq!(format_indo_date(nd), "Rabu, 30 Desember 2026");
+
+        cfg.prayer_enabled.insert("subuh".to_string(), false);
+        let now = chrono::NaiveTime::from_hms_opt(12, 0, 0).unwrap();
+        assert!(compute_row_status("04:00", PrayerKind::Subuh, None, now, &cfg) == RowStatus::Disabled);
+        assert!(compute_row_status("11:30", PrayerKind::Dzuhur, None, now, &cfg) == RowStatus::Done);
+        assert!(compute_row_status("15:00", PrayerKind::Ashar, Some(PrayerKind::Ashar), now, &cfg) == RowStatus::Next);
+        assert!(compute_row_status("18:00", PrayerKind::Maghrib, Some(PrayerKind::Ashar), now, &cfg) == RowStatus::Upcoming);
     }
 }
 
