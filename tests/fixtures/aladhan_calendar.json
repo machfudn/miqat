@@ -5,13 +5,11 @@
     {
       "timings": {
         "Fajr": "03:40 (WIB)",
-        "Sunrise": "05:05 (WIB)",
         "Dhuhr": "11:21 (WIB)",
         "Asr": "14:47 (WIB)",
         "Sunset": "17:37 (WIB)",
         "Maghrib": "17:37 (WIB)",
         "Isha": "18:53 (WIB)",
-        "Imsak": "03:30 (WIB)",
         "Midnight": "23:21 (WIB)",
         "Firstthird": "21:26 (WIB)",
         "Lastthird": "01:15 (WIB)"
@@ -81,9 +79,7 @@
         "midnightMode": "STANDARD",
         "school": "STANDARD",
         "offset": {
-          "Imsak": 0,
           "Fajr": 0,
-          "Sunrise": 0,
           "Dhuhr": 0,
           "Asr": 0,
           "Maghrib": 0,
@@ -96,13 +92,11 @@
     {
       "timings": {
         "Fajr": "03:40 (WIB)",
-        "Sunrise": "05:05 (WIB)",
         "Dhuhr": "11:21 (WIB)",
         "Asr": "14:47 (WIB)",
         "Sunset": "17:38 (WIB)",
         "Maghrib": "17:38 (WIB)",
         "Isha": "18:54 (WIB)",
-        "Imsak": "03:30 (WIB)",
         "Midnight": "23:21 (WIB)",
         "Firstthird": "21:27 (WIB)",
         "Lastthird": "01:16 (WIB)"
@@ -174,9 +168,7 @@
         "midnightMode": "STANDARD",
         "school": "STANDARD",
         "offset": {
-          "Imsak": 0,
           "Fajr": 0,
-          "Sunrise": 0,
           "Dhuhr": 0,
           "Asr": 0,
           "Maghrib": 0,
